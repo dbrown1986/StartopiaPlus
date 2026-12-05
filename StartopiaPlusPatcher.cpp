@@ -70,7 +70,7 @@ struct PatchConstants {
     char     szLevTxtFmt[28];     // "Text\\English\\Lev00.txt"
     char     szTitleTag[12];      // "title01"
     char     szPrefixMission[12]; // "Mission "
-    char     szPluginLoader[32];  // "StartopiaPluginsLoader.dll"
+    char     szPluginLoader[32];  // "StartopiaPluginsLoader-1.01.dll"
     char     szVersionFmt[24];    // "%d.%02d-StartopiaPlus" (offset 0xA0 -> VA 0x00CCD0A0)
 };
 #pragma pack(pop)
@@ -420,7 +420,7 @@ __declspec(naked) static void Trampoline_LoopBound()
 __declspec(naked) static void End_LoopBound() { __asm { mov eax, 0x0A } }
 
 // Replaces 6-byte indirect call: FF 15 <iatCreateWindowExA>
-// Loads StartopiaPluginsLoader.dll immediately before CreateWindowExA creates the game window,
+// Loads StartopiaPluginsLoader-1.01.dll immediately before CreateWindowExA creates the game window,
 // then tail-jumps to the real CreateWindowExA via cfg->ppCreateWindowExA (offset 0x24 in PatchConstants).
 #pragma code_seg(".payload$21")
 __declspec(naked) static void Trampoline_CreateWindowExA()
@@ -718,7 +718,7 @@ int main(int argc, char* argv[])
     std::strcpy(cfg->szLevTxtFmt, "Text\\English\\Lev00.txt");
     std::strcpy(cfg->szTitleTag, "title01");
     std::strcpy(cfg->szPrefixMission, "Mission ");
-    std::strcpy(cfg->szPluginLoader, "StartopiaPluginsLoader.dll");
+    std::strcpy(cfg->szPluginLoader, "StartopiaPluginsLoader-1.01.dll");
     std::strcpy(cfg->szVersionFmt, "%d.%02d-StartopiaPlus");
 
     // Redirect "%d.%02d" format string on startup loading & apology.tga screens
@@ -728,7 +728,7 @@ int main(int argc, char* argv[])
     }
 
     // Scan .text section for every 6-byte indirect call: FF 15 <iatCreateWindowExA>
-    // and redirect it to CALL vaTrWin (E8 <rel32> 90) so StartopiaPluginsLoader.dll loads
+    // and redirect it to CALL vaTrWin (E8 <rel32> 90) so StartopiaPluginsLoader-1.01.dll loads
     // right before CreateWindowExA opens the game window!
     int textRaw = RvaToRawOffset(pe, 0x00001000);
     size_t textSize = 0x0033AF86;
@@ -752,7 +752,7 @@ int main(int argc, char* argv[])
         std::cerr << "[ERROR] Could not locate any CreateWindowExA call sites in .text!\n";
         return 1;
     }
-    std::printf("[OK] Redirected %d CreateWindowExA call site(s) -> StartopiaPluginsLoader.dll\n", patchedWindowCalls);
+    std::printf("[OK] Redirected %d CreateWindowExA call site(s) -> StartopiaPluginsLoader-1.01.dll\n", patchedWindowCalls);
 
     // Campaign menu hooks
     WriteJmpHook(pe, 0x0059414D, vaTrEntry, 7);
