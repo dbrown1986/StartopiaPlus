@@ -1401,52 +1401,67 @@ void ExecuteSpawnPeep(const ModCommand& cmd, void* pPlayer)
         SpawnMP(0, &packedCoord, (int)cmd.id, 0, pPlayer, (int*)&attr);
     }
 
-    // Do NOT change the engine state after the spawn call.
-    // `FUN_00435650` already:
-    //   - sets the owner handle at `peep + 0x16` to pPlayer for EVERY Peep (Visitors too),
-    //   - sets the employee bit `peep + 0xBC & 4` only when `attr.flags & 1` (Resident) is set,
-    //     through FUN_0042b030.
-    // Calling the engine's fire / owner functions on the new Peep crashed the game
-    // (mod_crash.log, 2026-12-10 02:13:17), and the census only needs the employee bit.
+    // The spawn call (`FUN_00435650`) always sets the owner handle at `pPeep + 0x16` to the
+    // player passed in, for Visitors too. The hire state is the separate employee bit
+    // (`peep + 0xBC & 4`), which `attr.flags & 1` sets through `FUN_0042b030` at spawn time.
+    //   - Resident: the engine already hired the Peep. Only make the owner match.
+    //   - Visitor:  the engine did not hire it. Unhire it defensively and clear the owner
+    //               handle, the same way the engine's fire path does (`FUN_004fa8e0`).
+    // Only species 5..13 are hireable, but Visitors are cleared for every species.
     if (g_offsets.scriptAddEnergy == 0x000A0F60) {
-        __try {
-            DWORD tableVA = ResolveLiveEntityTableVA();
-            if (tableVA != 0) {
-                DWORD* entitySlots = (DWORD*)tableVA;
-                BYTE* pNewPeep = nullptr;
+        DWORD tableVA = ResolveLiveEntityTableVA();
+        if (tableVA != 0) {
+            DWORD* entitySlots = (DWORD*)tableVA;
+            BYTE* pNewPeep = nullptr;
 
-                USHORT h = (USHORT)(spawnedHandle & 0xFFFFU);
-                if (h > 0 && h < MAX_ENTITY_SLOTS && IsPlausibleUserPtr((void*)entitySlots[(size_t)h * 2])) {
-                    BYTE* cand = (BYTE*)entitySlots[(size_t)h * 2];
-                    if (GetEntityClassId(cand) == 1 && GetEntitySubTypeId(cand, 1) == (int)cmd.id) {
-                        pNewPeep = cand;
-                    }
-                }
-
-                // Fallback: newest Peep of this species that matches the wanted hire state.
-                if (pNewPeep == nullptr) {
-                    for (int slot = MAX_ENTITY_SLOTS - 1; slot >= 1; slot--) {
-                        BYTE* cand = (BYTE*)entitySlots[(size_t)slot * 2];
-                        if (!IsPlausibleUserPtr(cand)) continue;
-                        BYTE flags = *(BYTE*)(cand + 0x3E);
-                        if ((flags & 0x10) != 0) continue;
-                        if (GetEntityClassId(cand) != 1) continue;
-                        if (GetEntitySubTypeId(cand, 1) != (int)cmd.id) continue;
-                        if (IsPeepHired(cand) != cmd.resident) continue;
-                        pNewPeep = cand;
-                        break;
-                    }
-                }
-
-                if (pNewPeep != nullptr) {
-                    LogMsg("[EXEC-PEEP] %s Peep 0x%p hired=%d owner=0x%p\n",
-                        cmd.resident ? "Resident" : "Visitor", pNewPeep,
-                        IsPeepHired(pNewPeep) ? 1 : 0, (void*)GetPeepOwnerPlayer(pNewPeep));
+            USHORT h = (USHORT)(spawnedHandle & 0xFFFFU);
+            if (h > 0 && h < MAX_ENTITY_SLOTS && IsPlausibleUserPtr((void*)entitySlots[(size_t)h * 2])) {
+                BYTE* cand = (BYTE*)entitySlots[(size_t)h * 2];
+                if (GetEntityClassId(cand) == 1 && GetEntitySubTypeId(cand, 1) == (int)cmd.id) {
+                    pNewPeep = cand;
                 }
             }
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
-            LogMsg("[EXEC-PEEP] Post-spawn check skipped (exception)\n");
+
+            // Fallback: find the most recently allocated unowned peep of this species in the slot table
+            if (pNewPeep == nullptr) {
+                for (int slot = MAX_ENTITY_SLOTS - 1; slot >= 1; slot--) {
+                    BYTE* cand = (BYTE*)entitySlots[(size_t)slot * 2];
+                    if (!IsPlausibleUserPtr(cand)) continue;
+                    BYTE flags = *(BYTE*)(cand + 0x3E);
+                    if ((flags & 0x10) != 0) continue;
+                    if (GetEntityClassId(cand) == 1 && GetEntitySubTypeId(cand, 1) == (int)cmd.id) {
+                        if (!IsPeepHired(cand) || cmd.resident) {
+                            pNewPeep = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (pNewPeep != nullptr) {
+                typedef void(__thiscall* tSetPeepOwner)(void* pPeep, void* pTargetPlayer);
+                auto SetPeepOwner = (tSetPeepOwner)(g_baseAddress + 0x000FA8E0);
+
+                if (cmd.resident) {
+                    if (GetPeepOwnerPlayer(pNewPeep) != (DWORD)(uintptr_t)pPlayer) {
+                        SetPeepOwner(pNewPeep, pPlayer);
+                    }
+                    LogMsg("[EXEC-PEEP] Resident Peep 0x%p hired=%d owner=0x%p\n",
+                        pNewPeep, IsPeepHired(pNewPeep) ? 1 : 0, (void*)GetPeepOwnerPlayer(pNewPeep));
+                }
+                else {
+                    if (IsPeepHired(pNewPeep)) {
+                        typedef void(__fastcall* tFirePeep)(void* pPeep);
+                        auto FirePeep = (tFirePeep)(g_baseAddress + 0x0002B070);
+                        FirePeep(pNewPeep);
+                    }
+                    if (GetPeepOwnerPlayer(pNewPeep) != 0) {
+                        SetPeepOwner(pNewPeep, nullptr);
+                    }
+                    LogMsg("[EXEC-PEEP] Visitor Peep 0x%p hired=%d owner=0x%p\n",
+                        pNewPeep, IsPeepHired(pNewPeep) ? 1 : 0, (void*)GetPeepOwnerPlayer(pNewPeep));
+                }
+            }
         }
     }
 }
