@@ -52,7 +52,7 @@ bool    g_menuVisible = true;
 bool    g_alwaysOnTop = true;
 bool    g_freeNewSegments = false;
 static bool g_pluginInitialized = false;
-static RECT g_savedMenuRect = { 35, 35, 580, 620 };
+static RECT g_savedMenuRect = { 35, 35, 580, 650 };
 
 #define GAME_QUEUE_TIMER_ID    0x5A70
 #define GAME_CENSUS_TIMER_ID   0x5A71
@@ -61,6 +61,7 @@ static RECT g_savedMenuRect = { 35, 35, 580, 620 };
 void ProcessCommandQueueOnMainThread();
 void RefreshLiveEntityCounts(void* pPlayer);
 void EvaluateAutoMaintainRules(void* pPlayer);
+void UpdateClassicCountLabels();
 
 static void ResolvePluginDirPath(const char* fileName, char* outPath, size_t outSize)
 {
@@ -186,7 +187,7 @@ static const GameOffsets OFFSETS_RETAIL_1_00 = {
     0x005A7C9C, // DAT_009a7c9c
     0x003EB458, // DAT_007eb458
     0x003EB454, // DAT_007eb454
-    0x0040C02C  // Entity slot table
+    0x00000000  // Auto-resolved via FUN_004028c0 pattern / hook
 };
 
 // Profile 1: Startopia 1.01/1.01b (Retail/Steam/GOG) (TimeDateStamp: 0x3B727110)
@@ -205,7 +206,7 @@ static const GameOffsets OFFSETS_STEAM_1_01 = {
     0x005B4CD4, // DAT_009b4cd4
     0x003F7D18, // DAT_007f7d18
     0x003F7D14, // DAT_007f7d14
-    0x0040C02C  // DAT_0080c02c (verified in startopia_part_01/02)
+    0x0040C02C  // DAT_0080c02c (0x0080C02C - 0x00400000)
 };
 
 // Profile 2: Startopia 1.01.1-b3 (Non-Debug)
@@ -732,17 +733,28 @@ static int g_liveCrateCounts[18]{};
 static int g_liveHardplanSubCounts[45]{};
 static int g_liveTechSubCounts[165]{};
 static int g_totalLiveCrates = 0;
+static bool g_hasActiveCargoBay = false;
 
 static DWORD g_lastCensusTickMs = 0;
 static bool  g_forceCensusRefresh = true;
 
+// Fast non-VirtualQuery pointer sanity check (for hot-path SEH-guarded loops)
+// Startopia's pool allocator packs entities at arbitrary byte alignments (non-4-byte aligned),
+// so we check user-mode address bounds without requiring (v & 3) == 0.
+static inline bool IsPlausibleUserPtr(const void* ptr)
+{
+    uintptr_t v = reinterpret_cast<uintptr_t>(ptr);
+    return (v >= 0x00010000U && v < 0x7FFF0000U);
+}
+
 int ReadIntGetterFromVTable(BYTE* pEnt, int vtableByteOffset)
 {
-    if (!IsReadableMemory(pEnt, sizeof(DWORD))) return -1;
+    if (!IsPlausibleUserPtr(pEnt)) return -1;
     DWORD* vtable = *(DWORD**)pEnt;
-    if (!IsReadableMemory(vtable, vtableByteOffset + 4)) return -1;
+    if (!IsPlausibleUserPtr(vtable)) return -1;
     BYTE* fn = (BYTE*)vtable[vtableByteOffset / 4];
-    if (!IsReadableMemory(fn, 8)) return -1;
+    uintptr_t fnAddr = reinterpret_cast<uintptr_t>(fn);
+    if (fnAddr < 0x00010000U || fnAddr >= 0x7FFF0000U) return -1;
 
     // B8 XX XX XX XX C3 -> mov eax, imm32; ret
     if (fn[0] == 0xB8 && fn[5] == 0xC3) {
@@ -751,44 +763,247 @@ int ReadIntGetterFromVTable(BYTE* pEnt, int vtableByteOffset)
     // 8B 81 XX XX 00 00 -> mov eax, [ecx + disp32]
     if (fn[0] == 0x8B && fn[1] == 0x81) {
         int disp = *(int*)(fn + 2);
-        return IsReadableMemory(pEnt + disp, 4) ? *(int*)(pEnt + disp) : -1;
+        return (disp >= 0 && disp < 0x2000) ? *(int*)(pEnt + disp) : -1;
     }
     // 8B 41 XX -> mov eax, [ecx + disp8]
     if (fn[0] == 0x8B && fn[1] == 0x41) {
         int disp = *(char*)(fn + 2);
-        return IsReadableMemory(pEnt + disp, 4) ? *(int*)(pEnt + disp) : -1;
+        return (disp >= 0 && disp < 0x2000) ? *(int*)(pEnt + disp) : -1;
     }
     // 0F B6 81 XX XX 00 00 -> movzx eax, byte ptr [ecx + disp32]
     if (fn[0] == 0x0F && fn[1] == 0xB6 && fn[2] == 0x81) {
         int disp = *(int*)(fn + 3);
-        return IsReadableMemory(pEnt + disp, 1) ? *(BYTE*)(pEnt + disp) : -1;
+        return (disp >= 0 && disp < 0x2000) ? *(BYTE*)(pEnt + disp) : -1;
     }
     // 0F B6 41 XX -> movzx eax, byte ptr [ecx + disp8]
     if (fn[0] == 0x0F && fn[1] == 0xB6 && fn[2] == 0x41) {
         int disp = *(char*)(fn + 3);
-        return IsReadableMemory(pEnt + disp, 1) ? *(BYTE*)(pEnt + disp) : -1;
+        return (disp >= 0 && disp < 0x2000) ? *(BYTE*)(pEnt + disp) : -1;
     }
     // 0F B7 81 XX XX 00 00 -> movzx eax, word ptr [ecx + disp32]
     if (fn[0] == 0x0F && fn[1] == 0xB7 && fn[2] == 0x81) {
         int disp = *(int*)(fn + 3);
-        return IsReadableMemory(pEnt + disp, 2) ? *(USHORT*)(pEnt + disp) : -1;
+        return (disp >= 0 && disp < 0x2000) ? *(USHORT*)(pEnt + disp) : -1;
     }
     // 0F B7 41 XX -> movzx eax, word ptr [ecx + disp8]
     if (fn[0] == 0x0F && fn[1] == 0xB7 && fn[2] == 0x41) {
         int disp = *(char*)(fn + 3);
-        return IsReadableMemory(pEnt + disp, 2) ? *(USHORT*)(pEnt + disp) : -1;
+        return (disp >= 0 && disp < 0x2000) ? *(USHORT*)(pEnt + disp) : -1;
     }
     return -1;
 }
 
-void UpdateClassicCountLabels();
+// ==============================================================================
+// Global Entity Table Helpers (Verified against FUN_004028c0 / FUN_004328c0)
+// ==============================================================================
+static constexpr int MAX_ENTITY_SLOTS = 8192;
+static DWORD g_resolvedEntityTableVA = 0;
+static bool  g_entityTableChecked = false;
+
+DWORD ResolveLiveEntityTableVA()
+{
+    if (g_resolvedEntityTableVA != 0) return g_resolvedEntityTableVA;
+    if (g_entityTableChecked) return 0;
+    g_entityTableChecked = true;
+
+    // 1. Direct O(1) check of FUN_004028c0 instruction bytes (0F B7 01 66 85 C0 75 03 33 C0 C3 8B 04 85 [imm32] C3)
+    const BYTE patGetEntity[] = { 0x0F, 0xB7, 0x01, 0x66, 0x85, 0xC0, 0x75, 0x03, 0x33, 0xC0, 0xC3, 0x8B, 0x04, 0x85 };
+    BYTE* fnGetEnt = (BYTE*)(g_baseAddress + 0x000028C0);
+    if (IsReadableMemory(fnGetEnt, 19) &&
+        memcmp(fnGetEnt, patGetEntity, sizeof(patGetEntity)) == 0 &&
+        fnGetEnt[18] == 0xC3)
+    {
+        DWORD tableVA = *(DWORD*)(fnGetEnt + 14);
+        if (IsReadableMemory((void*)tableVA, 64)) {
+            g_resolvedEntityTableVA = tableVA;
+            LogMsg("[CENSUS] Resolved live entity table VA = 0x%08X via FUN_004028c0\n", tableVA);
+            return g_resolvedEntityTableVA;
+        }
+    }
+
+    // 2. Fallback to build-specific static RVA
+    if (g_offsets.entityTable != 0) {
+        DWORD tableVA = g_baseAddress + g_offsets.entityTable;
+        if (IsReadableMemory((void*)tableVA, 64)) {
+            g_resolvedEntityTableVA = tableVA;
+            LogMsg("[CENSUS] Using static entity table VA = 0x%08X\n", tableVA);
+            return g_resolvedEntityTableVA;
+        }
+    }
+
+    LogMsg("[CENSUS] Entity table VA not resolved for this build; census disabled.\n");
+    return 0;
+}
+
+// ==============================================================================
+// Native Entity & Per-Player Stats Reader (Verified in FUN_004dcad0 / FUN_004e5820 / FUN_004b1150)
+// ==============================================================================
+// Verified in startopia_part_03.txt & startopia_part_04.txt:
+// 1. Global entity linked-list (FUN_004b10f0 / FUN_004b1950):
+//    - Every active entity in the world has a slot handle in `DAT_0080c02c[handle * 2]`.
+//    - Each 8-byte slot entry at `0x0080C028 + handle * 8` stores:
+//        +0x00 (USHORT): prev entity handle in global list
+//        +0x02 (USHORT): next entity handle in global list
+//        +0x04 (void*) : entity pointer (`DAT_0080c02c`)
+// 2. Per-player owned-entity counts & linked lists (`FUN_004dcad0` & `FUN_004e5820`):
+//    - `FUN_004dcad0(pPlayer, entClass, subTypeId)` returns a 10-byte bucket struct for
+//      entities OWNED by `pPlayer` of that class & subtype:
+//        * entClass == 1 (Peeps & Droids owned by pPlayer -> Residents + Player Droids):
+//          bucket base = `(BYTE*)pPlayer + subTypeId * 10 + 0x1AE1D`
+//          - `+0x00` (USHORT): head entity handle in pPlayer's owned list
+//          - `+0x02` (USHORT): tail entity handle in pPlayer's owned list
+//          - `+0x04` (int)   : EXACT LIVE OWNED COUNT for that species!
+//          (Confirmed by `FUN_004f3ee0`: sums `*(int*)(pPlayer + 0x1ae51)` [species 5: 5*10 + 0x1AE1D + 4 = 0x1AE53],
+//           `0x1ae5b` [species 6], `0x1ae65` [species 7 Kasvagorian], ..., `0x1aefb` [species 22]!)
+//        * entClass == 2 (Crates & Portables owned by pPlayer):
+//          bucket base = `(BYTE*)pPlayer + (subTypeId * 5 + 0xB31) * 2` (`0x1662 + subTypeId * 10`)
+//          - `+0x04` (int)   : EXACT LIVE OWNED COUNT for that crate ID!
+//        * entClass == 8 (Rooms & Buildings owned by pPlayer):
+//          bucket base = `(BYTE*)pPlayer + subTypeId * 10 + 0x1B0CF`
+//          - `+0x04` (int)   : EXACT LIVE OWNED COUNT for that room type! (Cargo Bay = 10 -> `0x1B0CF + 100 + 4`)
+//    - Total Peeps on Station (Residents + Visitors combined):
+//        `*(int*)((BYTE*)pPlayer + 0x15CE)` (confirmed in `FUN_004e5820`: `"Peep_Count", (int)param_1 + 0x15ce`).
+
+int GetEntityClassId(BYTE* pEnt)
+{
+    int cls = ReadIntGetterFromVTable(pEnt, 0x18);
+    if (cls == 1 || cls == 2 || cls == 8) return cls;
+    int alt = ReadIntGetterFromVTable(pEnt, 0x1C);
+    if (alt == 1 || alt == 2 || alt == 8) return alt;
+    return cls;
+}
+
+int GetEntitySubTypeId(BYTE* pEnt, int entClass)
+{
+    int vSub = ReadIntGetterFromVTable(pEnt, 0x1C);
+    if (entClass == 8) {
+        if (vSub >= 1 && vSub <= 45) return vSub;
+        int rType = *(int*)(pEnt + 0xD2);
+        return (rType >= 1 && rType <= 45) ? rType : -1;
+    }
+
+    if (vSub >= 1 && vSub <= 23) return vSub;
+    int subByte = *(BYTE*)(pEnt + 0xDD);
+    return (subByte >= 1 && subByte <= 23) ? subByte : -1;
+}
+
+// ==============================================================================
+// Peep Owner (Resident vs. Visitor) - Verified in startopia_part_03.txt
+// ==============================================================================
+// FUN_004d50f0(pPeep, pPlayer) is the engine's owner setter:
+//   - clears the old owner:   `*(USHORT*)(pPeep + 0x16) = *(USHORT*)(pPlayer + 0x14)`
+//     (the owner is stored as an entity handle, not a raw pointer)
+//   - or sets it to 0 when the Peep is fired / not employed
+//   - and maintains the per-species counters at `pPlayer + species * 10 + 0x1AE1D + 2`
+// FUN_004d50d0(pPeep) resolves that handle back to a pointer:
+//   `return (&DAT_0080c02c)[*(USHORT*)(pPeep + 0x16) * 2];`
+// IMPORTANT: the owner handle is NOT the hire flag. `FUN_00435650` also calls the owner
+// setter for a Peep spawned as a Visitor, so both Residents and Visitors can point at the
+// player. Use `IsPeepHired()` (employee bit `peep + 0xBC & 4`) for the census.
+// NOTE: `*(BYTE*)(pEnt + 0xAD)` is NOT a hired flag. The engine increments that byte over time
+// (startopia_part_04.txt, ~line 27977: `*(char*)(peep + 0xad) = *(char*)(peep + 0xad) + 1;` until
+// it saturates at 0xFF), so a long-staying Visitor ends up looking "hired" by that test.
+DWORD GetPeepOwnerPlayer(BYTE* pEnt)
+{
+    if (!IsPlausibleUserPtr(pEnt)) return 0;
+
+    USHORT ownerHandle = 0;
+    memcpy(&ownerHandle, pEnt + 0x16, sizeof(USHORT));
+    if (ownerHandle == 0 || ownerHandle >= MAX_ENTITY_SLOTS) return 0;
+
+    DWORD tableVA = ResolveLiveEntityTableVA();
+    if (tableVA == 0) return 0;
+
+    DWORD* entitySlots = (DWORD*)tableVA;
+    DWORD owner = entitySlots[(size_t)ownerHandle * 2];
+    if (!IsPlausibleUserPtr((void*)owner)) return 0;
+    return owner;
+}
+
+// ==============================================================================
+// Peep Employee bit (Resident vs. Visitor) - Verified in startopia_part_01.txt
+// ==============================================================================
+// The real "hired" flag is bit 2 (0x04) of the byte at `peep + 0xBC`:
+//   - hire path (`startopia_part_01.txt`, ~line 48150):
+//         `(**(code **)(*this + 0xc))(pPlayer); *(byte *)(this + 0xbc) |= 4;`
+//   - FUN_0042b030 (hire) sets the bit, FUN_0042b070 (fire) clears it.
+//   - the save/load path stores it separately from the "leaving" bit 0x80.
+// The owner handle at `peep + 0x16` is NOT a hire flag: `FUN_00435650` calls the owner
+// setter (`vtable + 0x0C`) with the spawning player for EVERY Peep, so a spawned
+// Visitor also points at the player. That is why Visitors were counted as Residents.
+bool IsPeepHired(BYTE* pEnt)
+{
+    if (!IsPlausibleUserPtr(pEnt)) return false;
+    return (*(BYTE*)(pEnt + 0xBC) & 0x04) != 0;
+}
+
+// ==============================================================================
+// Locate Player's Active Cargo Bay (entClass == 8, Room Type 10)
+// ==============================================================================
+bool FindPlayerCargoBayPackedTile(void* pPlayer, int slotIndex, unsigned int& outPackedCoord)
+{
+    if (!IsPlausibleUserPtr(pPlayer)) return false;
+    DWORD tableVA = ResolveLiveEntityTableVA();
+    if (tableVA == 0) return false;
+
+    DWORD* entitySlots = (DWORD*)tableVA;
+
+    __try {
+        // Walk pPlayer's exact Cargo Bay room list from FUN_004dcad0(pPlayer, 8, 10):
+        // head handle is at *(USHORT*)((BYTE*)pPlayer + 10 * 10 + 0x1B0CF) = +0x1B133
+        USHORT curHandle = *(USHORT*)((BYTE*)pPlayer + 10 * 10 + 0x1B0CF);
+        int guard = 0;
+        while (curHandle != 0 && curHandle < MAX_ENTITY_SLOTS && guard++ < 512) {
+            BYTE* pEnt = (BYTE*)entitySlots[(size_t)curHandle * 2];
+            if (!IsPlausibleUserPtr(pEnt)) break;
+
+            USHORT nextHandle = *(USHORT*)(pEnt + 0x20);
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x10) == 0 && GetEntityClassId(pEnt) == 8 && GetEntitySubTypeId(pEnt, 8) == 10) {
+                int minX = *(int*)(pEnt + 0xAE);
+                int minZ = *(int*)(pEnt + 0xB2);
+                int maxX = *(int*)(pEnt + 0xB6);
+                int maxZ = *(int*)(pEnt + 0xBA);
+
+                int tileMinX = (minX >> 8) & 0xFF;
+                int tileMinZ = (minZ >> 8) & 0x1F;
+                int tileMaxX = (maxX >> 8) & 0xFF;
+                int tileMaxZ = (maxZ >> 8) & 0x1F;
+
+                if (tileMaxX - tileMinX >= 2) { tileMinX += 1; tileMaxX -= 1; }
+                if (tileMaxZ - tileMinZ >= 2) { tileMinZ += 1; tileMaxZ -= 1; }
+
+                int spanX = (tileMaxX >= tileMinX) ? (tileMaxX - tileMinX + 1) : 1;
+                int spanZ = (tileMaxZ >= tileMinZ) ? (tileMaxZ - tileMinZ + 1) : 1;
+
+                unsigned int targetX = (unsigned int)((tileMinX + (slotIndex % spanX)) & 0xFF);
+                unsigned int targetZ = (unsigned int)((tileMinZ + ((slotIndex / spanX) % spanZ)) & 0x1F);
+
+                unsigned int deck = 0;
+                int worldY = *(int*)(pEnt + 0x40);
+                if (worldY >= 0x4000) deck = 2;
+                else if (worldY >= 0x2000) deck = 1;
+
+                outPackedCoord = (((deck & 3U) << 5 | (targetZ & 0x1FU)) << 8) | (targetX & 0xFFU);
+                return true;
+            }
+            if (nextHandle == curHandle) break;
+            curHandle = nextHandle;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return false;
+}
 
 void RefreshLiveEntityCounts(void* pPlayer)
 {
-    if (pPlayer == nullptr || g_offsets.entityTable == 0) return;
+    if (!IsPlausibleUserPtr(pPlayer)) return;
+    DWORD tableVA = ResolveLiveEntityTableVA();
+    if (tableVA == 0) return;
 
-    DWORD* entitySlots = (DWORD*)(g_baseAddress + g_offsets.entityTable);
-    if (!IsReadableMemory(entitySlots, 16)) return;
+    DWORD* entitySlots = (DWORD*)tableVA;
 
     int resCounts[24]{};
     int visCounts[24]{};
@@ -799,90 +1014,90 @@ void RefreshLiveEntityCounts(void* pPlayer)
     int hpSubCounts[45]{};
     int techSubCounts[165]{};
     int totCrates = 0;
+    bool foundCargoBay = false;
 
     __try {
-        // 1. Walk pPlayer's Peep/Droid linked list (entClass = 1 -> offset (1 + 0x22D) * 10)
-        if (IsReadableMemory((BYTE*)pPlayer + (1 + 0x22D) * 10, sizeof(USHORT))) {
-            USHORT slotIdx = *(USHORT*)((BYTE*)pPlayer + (1 + 0x22D) * 10);
-            int safetyGuard = 0;
+        // 1 & 2. Single authoritative scan of the global entity slot table (`DAT_0080c02c`) for all
+        //        active Peeps & Droids (entClass == 1):
+        //        - Do NOT walk `pPlayer + sp * 10 + 0x1AE1D` via `+0x20`, because `+0x20` is the
+        //          doubly-linked list PREV pointer (`FUN_004b1dd0`), which breaks when the head Peep is fired.
+        //        - Do NOT filter out `(stateFlags & 0x01) == 0`, because Startopia clears bit `0x01`
+        //          (`FUN_0042e9a0`) whenever a Peep enters a room, berth, or turbolift!
+        //        - Instead, check `deck = *(char*)(pEnt + 0x3F)` (`0..2` = Sub/Leisure/Bio deck), which is
+        //          `0..2` for every real Peep/Droid on the station (even inside rooms/lifts) and `-1` (0xFF)
+        //          for the 3 unplaced background map-controller entities on a fresh sandbox!
+        //        - Resident vs. Visitor: use the engine's employee bit `pEnt + 0xBC & 4`
+        //          (see IsPeepHired()), not the owner handle and not the `+0xAD` byte.
+        for (int slot = 1; slot < MAX_ENTITY_SLOTS; slot++) {
+            BYTE* pEnt = (BYTE*)entitySlots[(size_t)slot * 2];
+            if (!IsPlausibleUserPtr(pEnt)) continue;
 
-            while (slotIdx != 0 && slotIdx < 32768 && safetyGuard++ < 32768) {
-                if (!IsReadableMemory(&entitySlots[slotIdx * 2], 8)) break;
-                BYTE* pEnt = (BYTE*)entitySlots[slotIdx * 2];
-                if (!IsReadableMemory(pEnt, 0x310)) break;
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x10) != 0) continue; // Destroyed / free slot
+            if ((stateFlags & 0x08) != 0) continue; // Departing / boarded ship
 
-                USHORT nextSlot = *(USHORT*)(pEnt + 0x20);
-                BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if (GetEntityClassId(pEnt) == 1) {
+                signed char deck = *(signed char*)(pEnt + 0x3F);
+                if (deck < 0 || deck > 2) continue; // Skip unplaced background/template entities
 
-                // Skip destroyed / dying / departing entities
-                if ((stateFlags & 0x18) == 0) {
-                    int speciesId = ReadIntGetterFromVTable(pEnt, 0x1C);
-                    if (speciesId < 1 || speciesId > 23) {
-                        speciesId = *(BYTE*)(pEnt + 0xDD);
+                int sp = GetEntitySubTypeId(pEnt, 1);
+                if (sp >= 1 && sp <= 23) {
+                    // A Peep is a Hired Resident when the engine's employee bit is set
+                    // (`peep + 0xBC & 4`: FUN_0042b030 sets it on hire, FUN_0042b070 clears
+                    // it on fire). The owner handle (`peep + 0x16`) is NOT a hire flag, because
+                    // the spawn call gives every Peep the spawning player as owner.
+                    bool isHired = IsPeepHired(pEnt);
+
+                    if (isHired) {
+                        resCounts[sp]++;
+                        totRes++;
                     }
-                    if (speciesId >= 1 && speciesId <= 23) {
-                        BYTE visitorFlag = *(BYTE*)(pEnt + 0x30D);
-                        bool isResident = (visitorFlag == 0) || (speciesId >= 1 && speciesId <= 4);
-                        if (isResident) {
-                            resCounts[speciesId]++;
-                            totRes++;
-                        }
-                        else {
-                            visCounts[speciesId]++;
-                            totVis++;
-                        }
+                    else {
+                        visCounts[sp]++;
+                        totVis++;
                     }
                 }
-                slotIdx = nextSlot;
             }
         }
 
-        // 2. Walk pPlayer's Crate/Portable linked list (entClass = 2 -> offset (2 + 0x22D) * 10)
-        if (IsReadableMemory((BYTE*)pPlayer + (2 + 0x22D) * 10, sizeof(USHORT))) {
-            USHORT slotIdx = *(USHORT*)((BYTE*)pPlayer + (2 + 0x22D) * 10);
-            int safetyGuard = 0;
-
-            while (slotIdx != 0 && slotIdx < 32768 && safetyGuard++ < 32768) {
-                if (!IsReadableMemory(&entitySlots[slotIdx * 2], 8)) break;
-                BYTE* pEnt = (BYTE*)entitySlots[slotIdx * 2];
-                if (!IsReadableMemory(pEnt, 0xE8)) break;
-
-                USHORT nextSlot = *(USHORT*)(pEnt + 0x20);
-                int entClass = ReadIntGetterFromVTable(pEnt, 0x18);
+        // 3. Walk pPlayer's native owned-crate linked list per Cargo ID (`FUN_004dcad0(pPlayer, 2, cargoId)`):
+        //    - Head handle at `(cargoId * 5 + 0xB31) * 2` (USHORT), next handle at `pEnt + 0x20` (USHORT)
+        for (int cid = 1; cid <= 17; cid++) {
+            size_t bucketOff = (size_t)(cid * 5 + 0xB31) * 2;
+            USHORT curHandle = 0;
+            memcpy(&curHandle, (BYTE*)pPlayer + bucketOff, sizeof(USHORT));
+            int guard = 0;
+            while (curHandle != 0 && curHandle < MAX_ENTITY_SLOTS && guard++ < 1024) {
+                BYTE* pEnt = (BYTE*)entitySlots[(size_t)curHandle * 2];
+                if (!IsPlausibleUserPtr(pEnt)) break;
+                USHORT nextHandle = 0;
+                memcpy(&nextHandle, pEnt + 0x20, sizeof(USHORT));
                 BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
-
-                bool isOnFloorOrCarried = (stateFlags & 0x01) != 0;
-                bool isInPatternBuffer = (stateFlags & 0x48) == 0x48;
-                bool isDestroyed = (stateFlags & 0x10) != 0;
-
-                if (entClass == 2 && (isOnFloorOrCarried || isInPatternBuffer) && !isDestroyed) {
-                    int cargoId = ReadIntGetterFromVTable(pEnt, 0x1C);
-                    if (cargoId < 1 || cargoId > 17) {
-                        cargoId = *(BYTE*)(pEnt + 0xDD);
-                    }
-                    if (cargoId >= 1 && cargoId <= 17) {
-                        crateCounts[cargoId]++;
-                        totCrates++;
-
-                        USHORT subTypeId = *(USHORT*)(pEnt + 0xDE);
-                        if (subTypeId == 0) {
-                            subTypeId = *(USHORT*)(pEnt + 0xE0);
-                        }
-                        if (cargoId == 15 && subTypeId >= 1 && subTypeId < 45) {
-                            hpSubCounts[subTypeId]++;
-                        }
-                        else if (cargoId == 5 && subTypeId >= 1 && subTypeId < 165) {
-                            techSubCounts[subTypeId]++;
-                        }
-                    }
+                if ((stateFlags & 0x10) == 0 && GetEntityClassId(pEnt) == 2) {
+                    crateCounts[cid]++;
+                    totCrates++;
+                    USHORT subTypeId = *(USHORT*)(pEnt + 0xDE);
+                    if (subTypeId == 0) subTypeId = *(USHORT*)(pEnt + 0xE0);
+                    if (cid == 15 && subTypeId >= 1 && subTypeId < 45) hpSubCounts[subTypeId]++;
+                    else if (cid == 5 && subTypeId >= 1 && subTypeId < 165) techSubCounts[subTypeId]++;
                 }
-                slotIdx = nextSlot;
+                if (nextHandle == curHandle) break;
+                curHandle = nextHandle;
             }
         }
+
+        // 4. Cargo Bay count from FUN_004dcad0(pPlayer, 8, 10).
+        //    The 10-byte bucket is { USHORT headHandle, int count, DWORD flags }, so the count
+        //    sits at bucket + 2 (`*(int*)(bucket + 2) += 1` in FUN_004d50f0, and FUN_004f3ee0
+        //    sums `pPlayer + species * 10 + 0x1AE1D + 2` as "Normal_Peep_Count").
+        int cargoBayCount = *(int*)((BYTE*)pPlayer + 10 * 10 + 0x1B0CF + 2);
+        foundCargoBay = (cargoBayCount > 0 && cargoBayCount < 100);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
+
+    g_hasActiveCargoBay = foundCargoBay;
 
     memcpy(g_livePeepResidentCounts, resCounts, sizeof(resCounts));
     memcpy(g_livePeepVisitorCounts, visCounts, sizeof(visCounts));
@@ -893,6 +1108,14 @@ void RefreshLiveEntityCounts(void* pPlayer)
     memcpy(g_liveHardplanSubCounts, hpSubCounts, sizeof(hpSubCounts));
     memcpy(g_liveTechSubCounts, techSubCounts, sizeof(techSubCounts));
     g_totalLiveCrates = totCrates;
+
+    static bool s_loggedFirstCensus = false;
+    if (!s_loggedFirstCensus && (totRes + totVis) > 0) {
+        s_loggedFirstCensus = true;
+        int enginePeepTotal = *(int*)((BYTE*)pPlayer + 0x15CE);
+        LogMsg("[CENSUS-DIAG] pPlayer=0x%p | Res=%d Vis=%d (EnginePeepCount=%d) Crates=%d CargoBay=%d\n",
+            pPlayer, totRes, totVis, enginePeepTotal, totCrates, foundCargoBay ? 1 : 0);
+    }
 
     g_lastCensusTickMs = GetTickCount();
     g_forceCensusRefresh = false;
@@ -925,6 +1148,7 @@ struct ModCommand {
     unsigned char skill;
     unsigned char dedication;
     unsigned char loyalty;
+    int batchSlotIndex;
 };
 
 std::queue<ModCommand> g_cmdQueue;
@@ -966,7 +1190,7 @@ void EvaluateAutoMaintainRules(void* pPlayer)
                 EnqueueCommand({
                     CMD_SPAWN_PEEP, 0, (unsigned int)id, 0,
                     sx, sy, rule.deck,
-                    rule.resident, rule.skill, rule.dedication, rule.loyalty
+                    rule.resident, rule.skill, rule.dedication, rule.loyalty, i
                     });
             }
             g_forceCensusRefresh = true;
@@ -991,7 +1215,7 @@ void EvaluateAutoMaintainRules(void* pPlayer)
                 EnqueueCommand({
                     CMD_SPAWN_CRATE, 0, (unsigned int)id, 0,
                     sx, sy, rule.deck,
-                    false, 0, 0, 0
+                    false, 0, 0, 0, i
                     });
             }
             g_forceCensusRefresh = true;
@@ -1026,10 +1250,27 @@ LONG WINAPI GlobalVectoredCrashHandler(PEXCEPTION_POINTERS ep)
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
+    // Ignore internal SEH probes inside our own DLL (handled safely by __try / __except)
     DWORD eip = ep->ContextRecord->Eip;
     if (g_baseAddress != 0 && eip >= g_baseAddress && eip < g_baseAddress + 0x00400000) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    HMODULE hFaultMod = nullptr;
+    if (GetModuleHandleExA(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCSTR>(static_cast<uintptr_t>(eip)),
+        &hFaultMod) && hFaultMod != nullptr)
+    {
+        HMODULE hSelf = nullptr;
+        if (GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(&GlobalVectoredCrashHandler),
+            &hSelf) && hFaultMod == hSelf)
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
+
     DWORD ghidraAddr = (g_baseAddress != 0 && eip >= g_baseAddress) ? (eip - g_baseAddress + 0x00400000) : 0;
 
     LogMsg("\n[FATAL CRASH] =====================================\n");
@@ -1150,26 +1391,98 @@ void ExecuteSpawnPeep(const ModCommand& cmd, void* pPlayer)
         cmd.id, cmd.localX, cmd.localZ, cmd.deck, cmd.resident ? 1 : 0,
         cmd.skill, cmd.dedication, cmd.loyalty, packedCoord);
 
+    unsigned int spawnedHandle = 0;
     if (mpFlag == 0) {
         auto SpawnSP = (tSpawnPeepSP)(g_baseAddress + g_offsets.spawnPeepSP);
-        SpawnSP(0, &packedCoord, cmd.id, 0, pPlayer, &attr);
+        spawnedHandle = SpawnSP(0, &packedCoord, cmd.id, 0, pPlayer, &attr);
     }
     else {
         auto SpawnMP = (tSpawnPeepMP)(g_baseAddress + g_offsets.spawnPeepMP);
         SpawnMP(0, &packedCoord, (int)cmd.id, 0, pPlayer, (int*)&attr);
     }
+
+    // The spawn call (`FUN_00435650`) always sets the owner handle at `pPeep + 0x16` to the
+    // player passed in, for Visitors too. The hire state is the separate employee bit
+    // (`peep + 0xBC & 4`), which `attr.flags & 1` sets through `FUN_0042b030` at spawn time.
+    //   - Resident: the engine already hired the Peep. Only make the owner match.
+    //   - Visitor:  the engine did not hire it. Unhire it defensively and clear the owner
+    //               handle, the same way the engine's fire path does (`FUN_004fa8e0`).
+    // Only species 5..13 are hireable, but Visitors are cleared for every species.
+    if (g_offsets.scriptAddEnergy == 0x000A0F60) {
+        DWORD tableVA = ResolveLiveEntityTableVA();
+        if (tableVA != 0) {
+            DWORD* entitySlots = (DWORD*)tableVA;
+            BYTE* pNewPeep = nullptr;
+
+            USHORT h = (USHORT)(spawnedHandle & 0xFFFFU);
+            if (h > 0 && h < MAX_ENTITY_SLOTS && IsPlausibleUserPtr((void*)entitySlots[(size_t)h * 2])) {
+                BYTE* cand = (BYTE*)entitySlots[(size_t)h * 2];
+                if (GetEntityClassId(cand) == 1 && GetEntitySubTypeId(cand, 1) == (int)cmd.id) {
+                    pNewPeep = cand;
+                }
+            }
+
+            // Fallback: find the most recently allocated unowned peep of this species in the slot table
+            if (pNewPeep == nullptr) {
+                for (int slot = MAX_ENTITY_SLOTS - 1; slot >= 1; slot--) {
+                    BYTE* cand = (BYTE*)entitySlots[(size_t)slot * 2];
+                    if (!IsPlausibleUserPtr(cand)) continue;
+                    BYTE flags = *(BYTE*)(cand + 0x3E);
+                    if ((flags & 0x10) != 0) continue;
+                    if (GetEntityClassId(cand) == 1 && GetEntitySubTypeId(cand, 1) == (int)cmd.id) {
+                        if (!IsPeepHired(cand) || cmd.resident) {
+                            pNewPeep = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (pNewPeep != nullptr) {
+                typedef void(__thiscall* tSetPeepOwner)(void* pPeep, void* pTargetPlayer);
+                auto SetPeepOwner = (tSetPeepOwner)(g_baseAddress + 0x000FA8E0);
+
+                if (cmd.resident) {
+                    if (GetPeepOwnerPlayer(pNewPeep) != (DWORD)(uintptr_t)pPlayer) {
+                        SetPeepOwner(pNewPeep, pPlayer);
+                    }
+                    LogMsg("[EXEC-PEEP] Resident Peep 0x%p hired=%d owner=0x%p\n",
+                        pNewPeep, IsPeepHired(pNewPeep) ? 1 : 0, (void*)GetPeepOwnerPlayer(pNewPeep));
+                }
+                else {
+                    if (IsPeepHired(pNewPeep)) {
+                        typedef void(__fastcall* tFirePeep)(void* pPeep);
+                        auto FirePeep = (tFirePeep)(g_baseAddress + 0x0002B070);
+                        FirePeep(pNewPeep);
+                    }
+                    if (GetPeepOwnerPlayer(pNewPeep) != 0) {
+                        SetPeepOwner(pNewPeep, nullptr);
+                    }
+                    LogMsg("[EXEC-PEEP] Visitor Peep 0x%p hired=%d owner=0x%p\n",
+                        pNewPeep, IsPeepHired(pNewPeep) ? 1 : 0, (void*)GetPeepOwnerPlayer(pNewPeep));
+                }
+            }
+        }
+    }
 }
 
-void ExecuteSpawnCrate(void* pPlayer, unsigned int cargoTypeId, unsigned int extraData, int localX, int localZ, int deck)
+void ExecuteSpawnCrate(void* pPlayer, unsigned int cargoTypeId, unsigned int extraData, int localX, int localZ, int deck, int batchSlotIndex)
 {
     if (cargoTypeId < 1 || cargoTypeId > 17) return;
 
     auto SpawnPortable = (tSpawnPortable)(g_baseAddress + g_offsets.spawnPortable);
-    unsigned int packedCoord = GetSafePlayerTile(pPlayer, localX, localZ, deck);
+    unsigned int packedCoord = 0;
+    bool routedToCargoBay = FindPlayerCargoBayPackedTile(pPlayer, batchSlotIndex, packedCoord);
+    if (!routedToCargoBay) {
+        packedCoord = GetSafePlayerTile(pPlayer, localX, localZ, deck);
+    }
+
     int flag = (cargoTypeId == 0xB || cargoTypeId == 0xC) ? 0 : 1;
 
-    LogMsg("[EXEC-CRATE] CargoID=%u | Extra=%u | Tile=(%d,%d) Deck=%d | Packed=0x%08X\n",
-        cargoTypeId, extraData, localX, localZ, deck, packedCoord);
+    LogMsg("[EXEC-CRATE] CargoID=%u | Extra=%u | %s | Packed=0x%08X\n",
+        cargoTypeId, extraData,
+        routedToCargoBay ? "Direct-to-CargoBay" : "Fallback-DeckTile",
+        packedCoord);
 
     unsigned int res = SpawnPortable(&packedCoord, cargoTypeId, 0, pPlayer, extraData, flag);
     LogMsg("[EXEC-CRATE] SpawnPortable returned: %u\n", res);
@@ -1377,7 +1690,7 @@ void ProcessCommandQueueOnMainThread()
         return;
     }
 
-    if (g_forceCensusRefresh) {
+    if (g_forceCensusRefresh || g_lastCensusTickMs == 0) {
         RefreshLiveEntityCounts(pPlayer);
     }
 
@@ -1407,11 +1720,18 @@ void ProcessCommandQueueOnMainThread()
             if (queueEmptied) RefreshLiveEntityCounts(pPlayer);
             break;
         case CMD_SPAWN_CRATE:
-            ExecuteSpawnCrate(pPlayer, cmd.id, cmd.extraData, cmd.localX, cmd.localZ, cmd.deck);
+            ExecuteSpawnCrate(pPlayer, cmd.id, cmd.extraData, cmd.localX, cmd.localZ, cmd.deck, cmd.batchSlotIndex);
             if (queueEmptied) RefreshLiveEntityCounts(pPlayer);
             break;
         case CMD_REFRESH_CENSUS:
             RefreshLiveEntityCounts(pPlayer);
+            {
+                int resCountField = 0;
+                memcpy(&resCountField, (BYTE*)pPlayer + 0x1B851, sizeof(int));
+                LogMsg("[CENSUS-REFRESH] Res=%d Vis=%d | pPlayer+0x1B851=%d | EnginePeepCount=%d\n",
+                    g_totalLiveResidents, g_totalLiveVisitors, resCountField,
+                    *(int*)((BYTE*)pPlayer + 0x15CE));
+            }
             break;
         }
     }
@@ -1489,6 +1809,7 @@ enum MenuControlIDs {
     IDC_BTN_PEEP_STEP_PLUS1,
     IDC_BTN_PEEP_STEP_PLUS10,
     IDC_BTN_PEEP_CLEAR_MAINTAIN,
+    IDC_LBL_PEEP_MAINTAIN_DISCLAIMER,
 
     IDC_LBL_CRATE_TYPE = 3001,
     IDC_COMBO_CRATE_TYPE,
@@ -1513,6 +1834,7 @@ enum MenuControlIDs {
     IDC_BTN_CRATE_STEP_PLUS1,
     IDC_BTN_CRATE_STEP_PLUS10,
     IDC_BTN_CRATE_CLEAR_MAINTAIN,
+    IDC_LBL_CRATE_MAINTAIN_DISCLAIMER,
 
     IDC_COMBO_BUILD_CAT = 4001,
     IDC_EDIT_BUILD_SEARCH,
@@ -1557,19 +1879,22 @@ void UpdateClassicCountLabels()
 
     if (cEntry.id == 15 && subId >= 1 && subId < 45) {
         sprintf_s(buf,
-            "Hardplan Crates: %d (This Sub-Type: %d) | Station Total Crates: %d",
-            g_liveCrateCounts[cEntry.id], g_liveHardplanSubCounts[subId], g_totalLiveCrates);
+            "Hardplan Crates: %d (Sub-Type: %d) | Total Crates: %d [%s]",
+            g_liveCrateCounts[cEntry.id], g_liveHardplanSubCounts[subId], g_totalLiveCrates,
+            g_hasActiveCargoBay ? "Cargo Bay Routing" : "Deck Fallback");
     }
     else if (cEntry.id == 5 && subId >= 1 && subId < 165) {
         sprintf_s(buf,
-            "Tech Crates: %d (This Sub-Type: %d) | Station Total Crates: %d",
-            g_liveCrateCounts[cEntry.id], g_liveTechSubCounts[subId], g_totalLiveCrates);
+            "Tech Crates: %d (Sub-Type: %d) | Total Crates: %d [%s]",
+            g_liveCrateCounts[cEntry.id], g_liveTechSubCounts[subId], g_totalLiveCrates,
+            g_hasActiveCargoBay ? "Cargo Bay Routing" : "Deck Fallback");
     }
     else {
         sprintf_s(buf,
-            "Selected Crate Type: %d on station | Station Total Crates: %d\n"
+            "Selected Crate: %d | Station Total: %d [%s]\n"
             "(Auto-refreshes every 15s)",
-            g_liveCrateCounts[cEntry.id], g_totalLiveCrates);
+            g_liveCrateCounts[cEntry.id], g_totalLiveCrates,
+            g_hasActiveCargoBay ? "Direct-to-CargoBay Active" : "Deck Tile Fallback");
     }
     SetWindowTextA(GetDlgItem(g_menuHwnd, IDC_LBL_CRATE_COUNTS), buf);
 }
@@ -1795,7 +2120,7 @@ void ApplyClassicPeepMaintainStep(HWND hwnd, int delta, bool forceEnableState, b
     rule.localX = baseX;
     rule.localZ = baseY;
     rule.deck = deck;
-    rule.resident = entry.canBeResident; // Auto-Maintain strictly hires Residents for hireable species
+    rule.resident = entry.canBeResident;
     rule.skill = skill;
     rule.dedication = ded;
     rule.loyalty = loy;
@@ -1871,7 +2196,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         g_tabHwnd = CreateWindowExA(0, WC_TABCONTROLA, "",
             WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
-            8, 32, 455, 500, hwnd, (HMENU)IDC_MAIN_TAB, nullptr, nullptr);
+            8, 32, 455, 535, hwnd, (HMENU)IDC_MAIN_TAB, nullptr, nullptr);
 
         const char* tabNames[] = {
             "Energy/Tech",
@@ -1989,6 +2314,9 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             382, 352, 48, 24, hwnd, (HMENU)IDC_BTN_PEEP_STEP_PLUS10, nullptr, nullptr);
         CreateWindowA("BUTTON", "Clear All Peep Maintain Rules", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
             22, 384, 425, 26, hwnd, (HMENU)IDC_BTN_PEEP_CLEAR_MAINTAIN, nullptr, nullptr);
+        CreateWindowA("STATIC",
+            "Note: Peep auto-maintain is in active development and may yield undesirable results.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 414, 425, 32, hwnd, (HMENU)IDC_LBL_PEEP_MAINTAIN_DISCLAIMER, nullptr, nullptr);
 
         // --- TAB 2: Crates ---
         CreateWindowA("STATIC", "Crate / Portable Type (Alphabetical):", WS_CHILD | WS_CLIPSIBLINGS,
@@ -2005,7 +2333,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         CreateWindowA("COMBOBOX", "", WS_CHILD | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST | WS_VSCROLL,
             22, 142, 425, 280, hwnd, (HMENU)IDC_COMBO_CRATE_SUBTYPE, nullptr, nullptr);
 
-        CreateWindowA("STATIC", "Target Deck:", WS_CHILD | WS_CLIPSIBLINGS,
+        CreateWindowA("STATIC", "Fallback Deck (Used if no Cargo Bay exists):", WS_CHILD | WS_CLIPSIBLINGS,
             22, 174, 425, 18, hwnd, (HMENU)IDC_LBL_CRATE_DECK, nullptr, nullptr);
         HWND hComboCrateDeck = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST,
             22, 194, 425, 120, hwnd, (HMENU)IDC_COMBO_CRATE_DECK, nullptr, nullptr);
@@ -2055,6 +2383,9 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             382, 350, 48, 24, hwnd, (HMENU)IDC_BTN_CRATE_STEP_PLUS10, nullptr, nullptr);
         CreateWindowA("BUTTON", "Clear All Crate Maintain Rules", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
             22, 382, 425, 26, hwnd, (HMENU)IDC_BTN_CRATE_CLEAR_MAINTAIN, nullptr, nullptr);
+        CreateWindowA("STATIC",
+            "Note: Crate auto-maintain is in active development and may yield undesirable results.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 412, 425, 32, hwnd, (HMENU)IDC_LBL_CRATE_MAINTAIN_DISCLAIMER, nullptr, nullptr);
 
         // --- TAB 3: Build Changers ---
         HWND hComboBuildCat = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST,
@@ -2092,16 +2423,16 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         // --- TAB 4: Help/About ---
         char helpBuf[768];
         sprintf_s(helpBuf,
-            "Startopia Cheeseburger Menu v1.60 (Classic Win32 UI)\n"
-            "Build Date: 12/02/2026 | Game: %s\n"
+            "Startopia Cheeseburger Menu v1.76\n"
+            "Build Date: 12/09/2026 | Game: %s\n"
             "Powered by Dear ImGui & MinHook\n"
             "Dedicated to Chris Nelson.\n\n"
             "• [%s] : Show / Hide this Menu Overlay\n"
             "• Edit plugins\\StartopiaCheeseburger.ini to toggle ImGui, Console, or Hotkey\n"
             "• Deck 0 = Sub Deck | Deck 1 = Leisure | Deck 2 = Bio\n"
-            "• Station Census: Refreshes every 15s (or click Refresh Counts)\n"
-            "• Auto-Maintain: Keeps chosen Residents or Standard Crates stocked\n"
-            "  automatically when station counts drop below your defined target.\n",
+            "• Cargo Bay Routing: Crates route straight to your Cargo Bay if built\n"
+            "  (otherwise falling back to your chosen Tile X / Tile Y / Deck).\n"
+            "• Auto-Maintain: Still in active development; may yield undesirable results.\n",
             g_offsets.versionLabel,
             g_config.hotkeyName);
         CreateWindowA("STATIC", helpBuf, WS_CHILD | WS_CLIPSIBLINGS,
@@ -2155,33 +2486,33 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ApplyMenuAlwaysOnTop(checked);
         }
         else if (id == IDC_BTN_NRG_ADD_50K && code == BN_CLICKED) {
-            EnqueueCommand({ CMD_ADD_ENERGY, 50000, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+            EnqueueCommand({ CMD_ADD_ENERGY, 50000, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
         }
         else if (id == IDC_BTN_NRG_ADD_500K && code == BN_CLICKED) {
-            EnqueueCommand({ CMD_ADD_ENERGY, 500000, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+            EnqueueCommand({ CMD_ADD_ENERGY, 500000, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
         }
         else if (id == IDC_BTN_NRG_SUB_50K && code == BN_CLICKED) {
-            EnqueueCommand({ CMD_ADD_ENERGY, -50000, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+            EnqueueCommand({ CMD_ADD_ENERGY, -50000, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
         }
         else if (id == IDC_BTN_NRG_APPLY_CUSTOM && code == BN_CLICKED) {
             char buf[64]{};
             GetWindowTextA(GetDlgItem(hwnd, IDC_EDIT_NRG_CUSTOM), buf, sizeof(buf));
             int val = atoi(buf);
             if (val != 0) {
-                EnqueueCommand({ CMD_ADD_ENERGY, val, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+                EnqueueCommand({ CMD_ADD_ENERGY, val, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
         }
         else if (id == IDC_CHK_NRG_FREE_SEGMENTS && code == BN_CLICKED) {
             g_freeNewSegments = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_NRG_FREE_SEGMENTS), BM_GETCHECK, 0, 0) == BST_CHECKED);
         }
         else if (id == IDC_BTN_NRG_UNLOCK_ALL_TECH && code == BN_CLICKED) {
-            EnqueueCommand({ CMD_UNLOCK_ALL_TECH, 0, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+            EnqueueCommand({ CMD_UNLOCK_ALL_TECH, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
         }
         else if (id == IDC_COMBO_PEEP_TYPE && code == CBN_SELCHANGE) {
             SyncPeepControlsForSelection();
         }
         else if (id == IDC_BTN_PEEP_REFRESH_COUNTS && code == BN_CLICKED) {
-            EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+            EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
         }
         else if (id == IDC_CHK_PEEP_MAINTAIN && code == BN_CLICKED) {
             bool checked = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_PEEP_MAINTAIN), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2243,7 +2574,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     EnqueueCommand({
                         CMD_SPAWN_PEEP, 0, entry.id, 0,
                         spawnX, spawnY, deck,
-                        isResident, skill, ded, loy
+                        isResident, skill, ded, loy, i
                         });
                 }
             }
@@ -2255,7 +2586,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             UpdateClassicCountLabels();
         }
         else if (id == IDC_BTN_CRATE_REFRESH_COUNTS && code == BN_CLICKED) {
-            EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+            EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
         }
         else if (id == IDC_CHK_CRATE_MAINTAIN && code == BN_CLICKED) {
             bool checked = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_CRATE_MAINTAIN), BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2312,7 +2643,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     EnqueueCommand({
                         CMD_SPAWN_CRATE, 0, entry.id, extraVal,
                         spawnX, spawnY, deck,
-                        false, 0, 0, 0
+                        false, 0, 0, 0, i
                         });
                 }
             }
@@ -2330,7 +2661,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 unsigned int defExtra = (entry.subTypeMode == 1) ? 117 : ((entry.subTypeMode != 0) ? 1 : 0);
                 int gx = (baseX + (i % 6)) & 0x0F;
                 int gz = (baseY + (i / 6)) & 0x1F;
-                EnqueueCommand({ CMD_SPAWN_CRATE, 0, entry.id, defExtra, gx, gz, deck, false, 0, 0, 0 });
+                EnqueueCommand({ CMD_SPAWN_CRATE, 0, entry.id, defExtra, gx, gz, deck, false, 0, 0, 0, i });
             }
         }
         else if ((id == IDC_COMBO_BUILD_CAT && code == CBN_SELCHANGE) ||
@@ -2385,7 +2716,7 @@ void CreateClassicMenuWindow(HMODULE hModule)
         "StartopiaStandaloneCheatMenu",
         "Startopia Cheeseburger Menu",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        35, 35, 488, 575,
+        35, 35, 488, 610,
         nullptr, nullptr, hModule, nullptr
     );
 
@@ -2513,15 +2844,15 @@ void RenderImGuiMenuContents()
             ImGui::Spacing();
 
             if (ImGui::Button("+50,000 Energy", ImVec2(164, 32))) {
-                EnqueueCommand({ CMD_ADD_ENERGY, 50000, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+                EnqueueCommand({ CMD_ADD_ENERGY, 50000, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
             ImGui::SameLine();
             if (ImGui::Button("+500,000 Energy", ImVec2(170, 32))) {
-                EnqueueCommand({ CMD_ADD_ENERGY, 500000, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+                EnqueueCommand({ CMD_ADD_ENERGY, 500000, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
             ImGui::SameLine();
             if (ImGui::Button("-50,000 Energy", ImVec2(164, 32))) {
-                EnqueueCommand({ CMD_ADD_ENERGY, -50000, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+                EnqueueCommand({ CMD_ADD_ENERGY, -50000, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
 
             ImGui::Spacing();
@@ -2534,7 +2865,7 @@ void RenderImGuiMenuContents()
             ImGui::InputInt("##CustomEnergy", &customEnergy, 10000, 50000);
             ImGui::SameLine();
             if (ImGui::Button("Apply Energy", ImVec2(218, 26)) && customEnergy != 0) {
-                EnqueueCommand({ CMD_ADD_ENERGY, customEnergy, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+                EnqueueCommand({ CMD_ADD_ENERGY, customEnergy, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
 
             ImGui::Spacing();
@@ -2542,7 +2873,7 @@ void RenderImGuiMenuContents()
             ImGui::Spacing();
 
             if (ImGui::Button("Unlock all tech", ImVec2(510, 36))) {
-                EnqueueCommand({ CMD_UNLOCK_ALL_TECH, 0, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+                EnqueueCommand({ CMD_UNLOCK_ALL_TECH, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
             ImGui::TextWrapped(
                 "Discovers @alltech (all theories & blueprints). Note: Avoid using "
@@ -2652,7 +2983,8 @@ void RenderImGuiMenuContents()
                         isResident,
                         (unsigned char)peepSkill,
                         (unsigned char)peepDed,
-                        (unsigned char)peepLoy
+                        (unsigned char)peepLoy,
+                        i
                         });
                 }
             }
@@ -2664,7 +2996,7 @@ void RenderImGuiMenuContents()
             ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "Station Population Census (Refreshes every 15s):");
             ImGui::SameLine(375.0f);
             if (ImGui::SmallButton("Refresh Counts##Peep")) {
-                EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+                EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
             ImGui::BulletText("Selected Species (%s): %d Residents | %d Visitors",
                 entry.label,
@@ -2734,6 +3066,10 @@ void RenderImGuiMenuContents()
                     g_peepMaintainRules[i].targetCount = 0;
                 }
             }
+
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f),
+                "Disclaimer: Peep counting & auto-maintain are in active development and may produce undesirable results.");
 
             ImGui::EndTabItem();
         }
@@ -2821,7 +3157,7 @@ void RenderImGuiMenuContents()
                 extraVal = g_furniturePlanCatalog[crateSubIdx].id;
             }
 
-            ImGui::TextUnformatted("Target Deck:");
+            ImGui::TextUnformatted("Fallback Deck (Routes directly to Cargo Bay if built):");
             ImGui::SetNextItemWidth(510.0f);
             ImGui::Combo("##CrateDeck", &crateDeck, deckLabels, 3);
 
@@ -2857,7 +3193,7 @@ void RenderImGuiMenuContents()
                     EnqueueCommand({
                         CMD_SPAWN_CRATE, 0, entry.id, extraVal,
                         spawnX, spawnY, crateDeck,
-                        false, 0, 0, 0
+                        false, 0, 0, 0, i
                         });
                 }
             }
@@ -2868,7 +3204,7 @@ void RenderImGuiMenuContents()
                     unsigned int defExtra = (cEntry.subTypeMode == 1) ? 117 : ((cEntry.subTypeMode != 0) ? 1 : 0);
                     int gx = (crateX + (i % 6)) & 0x0F;
                     int gz = (crateY + (i / 6)) & 0x1F;
-                    EnqueueCommand({ CMD_SPAWN_CRATE, 0, cEntry.id, defExtra, gx, gz, crateDeck, false, 0, 0, 0 });
+                    EnqueueCommand({ CMD_SPAWN_CRATE, 0, cEntry.id, defExtra, gx, gz, crateDeck, false, 0, 0, 0, i });
                 }
             }
 
@@ -2876,10 +3212,12 @@ void RenderImGuiMenuContents()
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
-            ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "Station Cargo Inventory (Refreshes every 15s):");
-            ImGui::SameLine(375.0f);
-            if (ImGui::SmallButton("Refresh Counts##Crate")) {
-                EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0 });
+            ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f),
+                "Station Cargo Inventory (15s Refresh | %s):",
+                g_hasActiveCargoBay ? "Cargo Bay Routing Active" : "Deck Fallback");
+            ImGui::SameLine(405.0f);
+            if (ImGui::SmallButton("Refresh##Crate")) {
+                EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
             ImGui::BulletText("Selected Crate (%s): %d on station (Station Total Crates: %d)",
                 entry.label,
@@ -2900,7 +3238,7 @@ void RenderImGuiMenuContents()
             bool canMaintain = (entry.subTypeMode == 0);
             ImGui::TextColored(ImVec4(0.65f, 1.0f, 0.70f, 1.0f),
                 canMaintain
-                ? "Auto-Maintain Standard Crates (Replenishes when consumed):"
+                ? "Auto-Maintain Standard Crates (Routes to Cargo Bay if built):"
                 : "Auto-Maintain Crates (Disabled for sub-type crates):");
 
             bool curCrateEnabled = false;
@@ -2954,6 +3292,10 @@ void RenderImGuiMenuContents()
                 }
             }
 
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f),
+                "Disclaimer: Crate auto-maintain is in active development and may produce undesirable results.");
+
             ImGui::EndTabItem();
         }
 
@@ -2990,7 +3332,7 @@ void RenderImGuiMenuContents()
             }
 
             ImGui::Separator();
-            ImGui::BeginChild("BuildVarsScroll", ImVec2(0, 355), false);
+            ImGui::BeginChild("BuildVarsScroll", ImVec2(0, 380), false);
 
             int shownCount = 0;
             for (size_t i = 0; i < g_buildVars.size(); i++) {
@@ -3052,20 +3394,20 @@ void RenderImGuiMenuContents()
         // --- TAB 4: Help/About ---
         if (ImGui::BeginTabItem("Help/About")) {
             ImGui::Spacing();
-            ImGui::TextUnformatted("Startopia Cheeseburger Menu v1.60 (Plugin Edition)");
-            ImGui::TextDisabled("Build Date: 12/02/2026  |  Game: %s", g_offsets.versionLabel);
+            ImGui::TextUnformatted("Startopia Cheeseburger Menu v1.76");
+            ImGui::TextDisabled("Build Date: 12/09/2026  |  Game: %s", g_offsets.versionLabel);
             ImGui::TextDisabled("Powered by Dear ImGui & MinHook  |  Dedicated to Chris Nelson.");
             ImGui::Separator();
             ImGui::Spacing();
             ImGui::BulletText("[%s] : Show / Hide this Menu Overlay", g_config.hotkeyName);
             ImGui::BulletText("INI File : plugins\\StartopiaCheeseburger.ini (auto-generated)");
             ImGui::BulletText("Decks : 0 = Sub Deck | 1 = Leisure | 2 = Bio");
-            ImGui::BulletText("Station Census : Refreshes every 15s (or click Refresh Counts)");
+            ImGui::BulletText("Station Census : Refreshes every 15s (or click Refresh)");
+            ImGui::BulletText("Cargo Bay Routing : Spawns crates directly into your Cargo Bay if built");
             ImGui::Spacing();
             ImGui::TextWrapped(
-                "Auto-Maintain: Define a target count for any Peep species (hires Residents) "
-                "or Standard Crate type. Whenever live station counts fall below your target, "
-                "replacements beam in automatically on a paced grid.");
+                "Note: Peep and crate auto-maintain features are in active development "
+                "and may yield undesirable results.");
             ImGui::EndTabItem();
         }
 
@@ -3090,7 +3432,7 @@ void RunImGuiWindowLoop(HMODULE hModule)
         wc.lpszClassName,
         "Startopia Cheeseburger Menu",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        35, 35, 545, 585,
+        35, 35, 545, 620,
         nullptr, nullptr, wc.hInstance, nullptr
     );
 
