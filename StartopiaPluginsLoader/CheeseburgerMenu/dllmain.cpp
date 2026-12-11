@@ -938,9 +938,14 @@ bool IsPeepHired(BYTE* pEnt)
 }
 
 // ==============================================================================
-// Locate Player's Active Cargo Bay (entClass == 8, Room Type 10)
+// Locate a DROP TILE just OUTSIDE the Player's Active Cargo Bay (entClass == 8,
+// Room Type 10).
+// A crate placed on a tile INSIDE the bay is absorbed into the bay inventory at
+// once: no crate on the deck, no cargo-droid animation, no shelf entry (only the
+// HUD count goes up). The engine's own crate deliveries land next to the bay and
+// a droid carries them in, so we drop just outside the bay footprint.
 // ==============================================================================
-bool FindPlayerCargoBayPackedTile(void* pPlayer, int slotIndex, unsigned int& outPackedCoord)
+bool FindPlayerCargoBayDropTile(void* pPlayer, int slotIndex, unsigned int& outPackedCoord)
 {
     if (!IsPlausibleUserPtr(pPlayer)) return false;
     DWORD tableVA = ResolveLiveEntityTableVA();
@@ -970,14 +975,26 @@ bool FindPlayerCargoBayPackedTile(void* pPlayer, int slotIndex, unsigned int& ou
                 int tileMaxX = (maxX >> 8) & 0xFF;
                 int tileMaxZ = (maxZ >> 8) & 0x1F;
 
-                if (tileMaxX - tileMinX >= 2) { tileMinX += 1; tileMaxX -= 1; }
-                if (tileMaxZ - tileMinZ >= 2) { tileMinZ += 1; tileMaxZ -= 1; }
+                // Build the ring of tiles that touch the bay footprint from the outside.
+                unsigned int cand[512];
+                int nCand = 0;
+                for (int x = tileMinX; x <= tileMaxX && nCand < 512; x++) {
+                    if (tileMinZ - 1 >= 0) cand[nCand++] = ((unsigned int)x << 8) | (unsigned int)(tileMinZ - 1);
+                }
+                for (int x = tileMinX; x <= tileMaxX && nCand < 512; x++) {
+                    if (tileMaxZ + 1 <= 31) cand[nCand++] = ((unsigned int)x << 8) | (unsigned int)(tileMaxZ + 1);
+                }
+                for (int z = tileMinZ; z <= tileMaxZ && nCand < 512; z++) {
+                    if (tileMinX - 1 >= 0) cand[nCand++] = ((unsigned int)(tileMinX - 1) << 8) | (unsigned int)z;
+                }
+                for (int z = tileMinZ; z <= tileMaxZ && nCand < 512; z++) {
+                    if (tileMaxX + 1 <= 255) cand[nCand++] = ((unsigned int)(tileMaxX + 1) << 8) | (unsigned int)z;
+                }
+                if (nCand == 0) return false;
 
-                int spanX = (tileMaxX >= tileMinX) ? (tileMaxX - tileMinX + 1) : 1;
-                int spanZ = (tileMaxZ >= tileMinZ) ? (tileMaxZ - tileMinZ + 1) : 1;
-
-                unsigned int targetX = (unsigned int)((tileMinX + (slotIndex % spanX)) & 0xFF);
-                unsigned int targetZ = (unsigned int)((tileMinZ + ((slotIndex / spanX) % spanZ)) & 0x1F);
+                unsigned int cell = cand[slotIndex % nCand];
+                unsigned int targetX = (cell >> 8) & 0xFFU;
+                unsigned int targetZ = cell & 0xFFU;
 
                 unsigned int deck = 0;
                 int worldY = *(int*)(pEnt + 0x40);
@@ -1251,7 +1268,12 @@ LONG WINAPI GlobalVectoredCrashHandler(PEXCEPTION_POINTERS ep)
     }
 
     // Ignore internal SEH probes inside our own DLL (handled safely by __try / __except)
-    DWORD eip = ep->ContextRecord->Eip;
+    // Instruction pointer: `Eip` is 32-bit only, `Rip` is 64-bit only.
+#if defined(_WIN64)
+    uintptr_t eip = (uintptr_t)ep->ContextRecord->Rip;
+#else
+    uintptr_t eip = (uintptr_t)ep->ContextRecord->Eip;
+#endif
     if (g_baseAddress != 0 && eip >= g_baseAddress && eip < g_baseAddress + 0x00400000) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -1271,10 +1293,10 @@ LONG WINAPI GlobalVectoredCrashHandler(PEXCEPTION_POINTERS ep)
         }
     }
 
-    DWORD ghidraAddr = (g_baseAddress != 0 && eip >= g_baseAddress) ? (eip - g_baseAddress + 0x00400000) : 0;
+    DWORD ghidraAddr = (DWORD)((g_baseAddress != 0 && eip >= g_baseAddress) ? (eip - g_baseAddress + 0x00400000) : 0);
 
     LogMsg("\n[FATAL CRASH] =====================================\n");
-    LogMsg("Exception Code : 0x%08X | Live EIP: 0x%08X | Ghidra: 0x%08X\n", code, eip, ghidraAddr);
+    LogMsg("Exception Code : 0x%08X | Live EIP: 0x%08X | Ghidra: 0x%08X\n", code, (unsigned int)eip, ghidraAddr);
     if (code == EXCEPTION_ACCESS_VIOLATION) {
         LogMsg("Access Type    : %s memory at 0x%08X\n",
             ep->ExceptionRecord->ExceptionInformation[0] ? "WRITING" : "READING",
@@ -1401,67 +1423,52 @@ void ExecuteSpawnPeep(const ModCommand& cmd, void* pPlayer)
         SpawnMP(0, &packedCoord, (int)cmd.id, 0, pPlayer, (int*)&attr);
     }
 
-    // The spawn call (`FUN_00435650`) always sets the owner handle at `pPeep + 0x16` to the
-    // player passed in, for Visitors too. The hire state is the separate employee bit
-    // (`peep + 0xBC & 4`), which `attr.flags & 1` sets through `FUN_0042b030` at spawn time.
-    //   - Resident: the engine already hired the Peep. Only make the owner match.
-    //   - Visitor:  the engine did not hire it. Unhire it defensively and clear the owner
-    //               handle, the same way the engine's fire path does (`FUN_004fa8e0`).
-    // Only species 5..13 are hireable, but Visitors are cleared for every species.
+    // Do NOT change the engine state after the spawn call.
+    // `FUN_00435650` already:
+    //   - sets the owner handle at `peep + 0x16` to pPlayer for EVERY Peep (Visitors too),
+    //   - sets the employee bit `peep + 0xBC & 4` only when `attr.flags & 1` (Resident) is set,
+    //     through FUN_0042b030.
+    // Calling the engine's fire / owner functions on the new Peep crashed the game
+    // (mod_crash.log, 2026-12-10 02:13:17), and the census only needs the employee bit.
     if (g_offsets.scriptAddEnergy == 0x000A0F60) {
-        DWORD tableVA = ResolveLiveEntityTableVA();
-        if (tableVA != 0) {
-            DWORD* entitySlots = (DWORD*)tableVA;
-            BYTE* pNewPeep = nullptr;
+        __try {
+            DWORD tableVA = ResolveLiveEntityTableVA();
+            if (tableVA != 0) {
+                DWORD* entitySlots = (DWORD*)tableVA;
+                BYTE* pNewPeep = nullptr;
 
-            USHORT h = (USHORT)(spawnedHandle & 0xFFFFU);
-            if (h > 0 && h < MAX_ENTITY_SLOTS && IsPlausibleUserPtr((void*)entitySlots[(size_t)h * 2])) {
-                BYTE* cand = (BYTE*)entitySlots[(size_t)h * 2];
-                if (GetEntityClassId(cand) == 1 && GetEntitySubTypeId(cand, 1) == (int)cmd.id) {
-                    pNewPeep = cand;
-                }
-            }
-
-            // Fallback: find the most recently allocated unowned peep of this species in the slot table
-            if (pNewPeep == nullptr) {
-                for (int slot = MAX_ENTITY_SLOTS - 1; slot >= 1; slot--) {
-                    BYTE* cand = (BYTE*)entitySlots[(size_t)slot * 2];
-                    if (!IsPlausibleUserPtr(cand)) continue;
-                    BYTE flags = *(BYTE*)(cand + 0x3E);
-                    if ((flags & 0x10) != 0) continue;
+                USHORT h = (USHORT)(spawnedHandle & 0xFFFFU);
+                if (h > 0 && h < MAX_ENTITY_SLOTS && IsPlausibleUserPtr((void*)entitySlots[(size_t)h * 2])) {
+                    BYTE* cand = (BYTE*)entitySlots[(size_t)h * 2];
                     if (GetEntityClassId(cand) == 1 && GetEntitySubTypeId(cand, 1) == (int)cmd.id) {
-                        if (!IsPeepHired(cand) || cmd.resident) {
-                            pNewPeep = cand;
-                            break;
-                        }
+                        pNewPeep = cand;
                     }
+                }
+
+                // Fallback: newest Peep of this species that matches the wanted hire state.
+                if (pNewPeep == nullptr) {
+                    for (int slot = MAX_ENTITY_SLOTS - 1; slot >= 1; slot--) {
+                        BYTE* cand = (BYTE*)entitySlots[(size_t)slot * 2];
+                        if (!IsPlausibleUserPtr(cand)) continue;
+                        BYTE flags = *(BYTE*)(cand + 0x3E);
+                        if ((flags & 0x10) != 0) continue;
+                        if (GetEntityClassId(cand) != 1) continue;
+                        if (GetEntitySubTypeId(cand, 1) != (int)cmd.id) continue;
+                        if (IsPeepHired(cand) != cmd.resident) continue;
+                        pNewPeep = cand;
+                        break;
+                    }
+                }
+
+                if (pNewPeep != nullptr) {
+                    LogMsg("[EXEC-PEEP] %s Peep 0x%p hired=%d owner=0x%p\n",
+                        cmd.resident ? "Resident" : "Visitor", pNewPeep,
+                        IsPeepHired(pNewPeep) ? 1 : 0, (void*)GetPeepOwnerPlayer(pNewPeep));
                 }
             }
-
-            if (pNewPeep != nullptr) {
-                typedef void(__thiscall* tSetPeepOwner)(void* pPeep, void* pTargetPlayer);
-                auto SetPeepOwner = (tSetPeepOwner)(g_baseAddress + 0x000FA8E0);
-
-                if (cmd.resident) {
-                    if (GetPeepOwnerPlayer(pNewPeep) != (DWORD)(uintptr_t)pPlayer) {
-                        SetPeepOwner(pNewPeep, pPlayer);
-                    }
-                    LogMsg("[EXEC-PEEP] Resident Peep 0x%p hired=%d owner=0x%p\n",
-                        pNewPeep, IsPeepHired(pNewPeep) ? 1 : 0, (void*)GetPeepOwnerPlayer(pNewPeep));
-                }
-                else {
-                    if (IsPeepHired(pNewPeep)) {
-                        typedef void(__fastcall* tFirePeep)(void* pPeep);
-                        auto FirePeep = (tFirePeep)(g_baseAddress + 0x0002B070);
-                        FirePeep(pNewPeep);
-                    }
-                    if (GetPeepOwnerPlayer(pNewPeep) != 0) {
-                        SetPeepOwner(pNewPeep, nullptr);
-                    }
-                    LogMsg("[EXEC-PEEP] Visitor Peep 0x%p hired=%d owner=0x%p\n",
-                        pNewPeep, IsPeepHired(pNewPeep) ? 1 : 0, (void*)GetPeepOwnerPlayer(pNewPeep));
-                }
-            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            LogMsg("[EXEC-PEEP] Post-spawn check skipped (exception)\n");
         }
     }
 }
@@ -1472,7 +1479,7 @@ void ExecuteSpawnCrate(void* pPlayer, unsigned int cargoTypeId, unsigned int ext
 
     auto SpawnPortable = (tSpawnPortable)(g_baseAddress + g_offsets.spawnPortable);
     unsigned int packedCoord = 0;
-    bool routedToCargoBay = FindPlayerCargoBayPackedTile(pPlayer, batchSlotIndex, packedCoord);
+    bool routedToCargoBay = FindPlayerCargoBayDropTile(pPlayer, batchSlotIndex, packedCoord);
     if (!routedToCargoBay) {
         packedCoord = GetSafePlayerTile(pPlayer, localX, localZ, deck);
     }
@@ -1481,7 +1488,7 @@ void ExecuteSpawnCrate(void* pPlayer, unsigned int cargoTypeId, unsigned int ext
 
     LogMsg("[EXEC-CRATE] CargoID=%u | Extra=%u | %s | Packed=0x%08X\n",
         cargoTypeId, extraData,
-        routedToCargoBay ? "Direct-to-CargoBay" : "Fallback-DeckTile",
+        routedToCargoBay ? "Tile-Next-To-CargoBay" : "Fallback-DeckTile",
         packedCoord);
 
     unsigned int res = SpawnPortable(&packedCoord, cargoTypeId, 0, pPlayer, extraData, flag);
@@ -2423,7 +2430,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         // --- TAB 4: Help/About ---
         char helpBuf[768];
         sprintf_s(helpBuf,
-            "Startopia Cheeseburger Menu v1.77\n"
+            "Startopia Cheeseburger Menu v1.5.3 (Classic Win32 UI)\n"
             "Build Date: 12/09/2026 | Game: %s\n"
             "Powered by Dear ImGui & MinHook\n"
             "Dedicated to Chris Nelson.\n\n"
@@ -3394,7 +3401,7 @@ void RenderImGuiMenuContents()
         // --- TAB 4: Help/About ---
         if (ImGui::BeginTabItem("Help/About")) {
             ImGui::Spacing();
-            ImGui::TextUnformatted("Startopia Cheeseburger Menu v1.77");
+            ImGui::TextUnformatted("Startopia Cheeseburger Menu v1.5.3 (Plugin Edition)");
             ImGui::TextDisabled("Build Date: 12/09/2026  |  Game: %s", g_offsets.versionLabel);
             ImGui::TextDisabled("Powered by Dear ImGui & MinHook  |  Dedicated to Chris Nelson.");
             ImGui::Separator();
@@ -3556,7 +3563,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 
     if (g_gameHwnd != nullptr) {
         if (pOriginalGameWndProc == nullptr) {
-            pOriginalGameWndProc = (WNDPROC)SetWindowLongA(g_gameHwnd, GWL_WNDPROC, (LONG)SubclassGameWndProc);
+            pOriginalGameWndProc = (WNDPROC)SetWindowLongPtrA(g_gameHwnd, GWLP_WNDPROC, (LONG_PTR)SubclassGameWndProc);
             SetTimer(g_gameHwnd, GAME_QUEUE_TIMER_ID, 100, nullptr);
             SetTimer(g_gameHwnd, GAME_CENSUS_TIMER_ID, CENSUS_REFRESH_MS, nullptr);
         }
