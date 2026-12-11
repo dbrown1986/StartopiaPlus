@@ -59,6 +59,7 @@ static int  g_frozenDebt = 0;
 static bool g_freezeEnergyCaptured = false;
 static void* g_frozenPlayer = nullptr;
 static bool  g_fastPlantGrowth = false;
+static int   g_plantGrowthMultiplier = 10;   // 1..10, chosen in the Misc tab
 typedef void(__fastcall* TreeUpdateFn)(int* pTree);
 static TreeUpdateFn g_pOriginalTreeUpdate = nullptr;
 static bool g_pluginInitialized = false;
@@ -69,6 +70,9 @@ static RECT g_savedMenuRect = { 35, 35, 580, 650 };
 #define GAME_FREEZE_TIMER_ID   0x5A72
 #define CENSUS_REFRESH_MS      15000
 
+int ClampInt(int val, int minVal, int maxVal);
+void LoadAutoMaintainFromIni();
+void SaveAutoMaintainToIni();
 void ProcessCommandQueueOnMainThread();
 void ApplyEnergyFreeze();
 void SetFastPlantGrowth(bool enable);
@@ -470,6 +474,8 @@ void LoadOrCreateIniConfig()
     g_config.showMenuOnStart = ParseIniBool(buf, true);
 
     g_menuVisible = g_config.showMenuOnStart;
+
+    LoadAutoMaintainFromIni();
 }
 
 // ==============================================================================
@@ -776,6 +782,7 @@ static int g_liveCrateCounts[18]{};
 static int g_liveCrateOwnerCounts[18]{};
 static int g_liveCrateBucketCounts[18]{};
 static int g_liveCrateListCounts[18]{};
+static int g_liveCrateMyCounts[18]{};   // Live class-2 crates whose owner handle is this player
 static int g_liveHardplanSubCounts[45]{};
 static int g_liveTechSubCounts[165]{};
 static int g_totalLiveCrates = 0;
@@ -783,6 +790,98 @@ static bool g_hasActiveCargoBay = false;
 
 static DWORD g_lastCensusTickMs = 0;
 static bool  g_forceCensusRefresh = true;
+
+// ==============================================================================
+// Save / load the preferred auto-maintain numbers
+// The Save button in the Peeps and Crates tabs writes the current rules to the
+// plugin INI. The DLL loads them again at the next game start.
+// ==============================================================================
+void LoadAutoMaintainFromIni()
+{
+    if (g_iniPath[0] == 0) return;
+
+    char key[32]{};
+    char buf[192]{};
+
+    for (int i = 0; i < 24; i++) {
+        sprintf_s(key, "Peep%d", i);
+        buf[0] = '\0';
+        GetPrivateProfileStringA("AutoMaintain", key, "", buf, sizeof(buf), g_iniPath);
+        if (buf[0] == '\0') continue;
+
+        int en = 0, target = 0, x = 6, z = 6, deck = 0, res = 1, sk = 5, de = 5, lo = 5;
+        if (sscanf_s(buf, "%d,%d,%d,%d,%d,%d,%d,%d,%d",
+            &en, &target, &x, &z, &deck, &res, &sk, &de, &lo) != 9) continue;
+
+        PeepMaintainRule& r = g_peepMaintainRules[i];
+        r.enabled = (en != 0);
+        r.targetCount = ClampInt(target, 0, 999);
+        r.localX = ClampInt(x, 0, 15);
+        r.localZ = ClampInt(z, 0, 31);
+        r.deck = ClampInt(deck, 0, 2);
+        r.resident = (res != 0);
+        r.skill = (unsigned char)ClampInt(sk, 0, 5);
+        r.dedication = (unsigned char)ClampInt(de, 0, 5);
+        r.loyalty = (unsigned char)ClampInt(lo, 0, 5);
+    }
+
+    for (int i = 1; i < 18; i++) {
+        sprintf_s(key, "Crate%d", i);
+        buf[0] = '\0';
+        GetPrivateProfileStringA("AutoMaintain", key, "", buf, sizeof(buf), g_iniPath);
+        if (buf[0] == '\0') continue;
+
+        int en = 0, target = 0, x = 8, z = 6, deck = 0;
+        if (sscanf_s(buf, "%d,%d,%d,%d,%d", &en, &target, &x, &z, &deck) != 5) continue;
+
+        CrateMaintainRule& r = g_crateMaintainRules[i];
+        r.enabled = (en != 0);
+        r.targetCount = ClampInt(target, 0, 999);
+        r.localX = ClampInt(x, 0, 15);
+        r.localZ = ClampInt(z, 0, 31);
+        r.deck = ClampInt(deck, 0, 2);
+    }
+
+    g_forceCensusRefresh = true;
+    LogMsg("[INI] Loaded saved auto-maintain rules.\n");
+}
+
+void SaveAutoMaintainToIni()
+{
+    if (g_iniPath[0] == 0) {
+        LogMsg("[INI] No INI path, auto-maintain rules not saved.\n");
+        return;
+    }
+
+    char key[32]{};
+    char buf[192]{};
+    int saved = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_maintainMutex);
+
+        for (int i = 0; i < 24; i++) {
+            const PeepMaintainRule& r = g_peepMaintainRules[i];
+            sprintf_s(buf, "%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                r.enabled ? 1 : 0, r.targetCount, r.localX, r.localZ, r.deck,
+                r.resident ? 1 : 0, (int)r.skill, (int)r.dedication, (int)r.loyalty);
+            sprintf_s(key, "Peep%d", i);
+            WritePrivateProfileStringA("AutoMaintain", key, buf, g_iniPath);
+            saved++;
+        }
+
+        for (int i = 1; i < 18; i++) {
+            const CrateMaintainRule& r = g_crateMaintainRules[i];
+            sprintf_s(buf, "%d,%d,%d,%d,%d",
+                r.enabled ? 1 : 0, r.targetCount, r.localX, r.localZ, r.deck);
+            sprintf_s(key, "Crate%d", i);
+            WritePrivateProfileStringA("AutoMaintain", key, buf, g_iniPath);
+            saved++;
+        }
+    }
+
+    LogMsg("[INI] Saved %d auto-maintain rule(s) to %s\n", saved, g_iniPath);
+}
 
 // Fast non-VirtualQuery pointer sanity check (for hot-path SEH-guarded loops)
 // Startopia's pool allocator packs entities at arbitrary byte alignments (non-4-byte aligned),
@@ -1077,6 +1176,14 @@ void RefreshLiveEntityCounts(void* pPlayer)
     int crateOwnerCounts[18]{};
     int crateBucketCounts[18]{};
     int crateListCounts[18]{};
+    int crateMyCounts[18]{};
+
+    // Crate owner handle sits at crate + 0x16 and holds the owner's handle
+    // (`*(short *)(this + 0x16) = param_1[5]` in FUN_004d5830). The player's own
+    // handle is pPlayer + 0x14. This lets us count only THIS player's crates of
+    // one cargo id, instead of every crate on the station.
+    USHORT myPlayerHandle = 0;
+    memcpy(&myPlayerHandle, (BYTE*)pPlayer + 0x14, sizeof(USHORT));
     int hpSubCounts[45]{};
     int techSubCounts[165]{};
     int totCrates = 0;
@@ -1104,14 +1211,21 @@ void RefreshLiveEntityCounts(void* pPlayer)
             if ((stateFlags & 0x08) != 0) continue; // Departing / boarded ship
 
             if (GetEntityClassId(pEnt) == 2) {
-                // Fallback crate count. A crate on a deck, or a crate a cargo droid has
-                // carried into the Cargo Bay, can drop out of the player's owned list while
-                // it still exists. A stored crate also has no owner handle. So count every
-                // live class 2 portable, not only the owned ones. Without this the count
-                // stays 0 and auto-maintain spawns a copy every 15 s.
+                // Crate count by type, for this player only. The owner handle is at
+                // crate + 0x16 (FUN_004d5750/FUN_004d5830 copy the owner's handle from
+                // owner + 0x14 into it). Crates that leave the player's owned list (a
+                // droid carries one, or it sits in the Cargo Bay) still have this owner
+                // handle, so they are still counted. Other companies' crates are not.
                 class2Total++;
                 int cid = GetEntitySubTypeId(pEnt, 2);
-                if (cid >= 1 && cid <= 17) crateOwnerCounts[cid]++;
+                if (cid >= 1 && cid <= 17) {
+                    crateOwnerCounts[cid]++;
+                    USHORT ownerHandle = 0;
+                    memcpy(&ownerHandle, pEnt + 0x16, sizeof(USHORT));
+                    if (myPlayerHandle != 0 && ownerHandle == myPlayerHandle) {
+                        crateMyCounts[cid]++;
+                    }
+                }
             }
 
             if (GetEntityClassId(pEnt) == 1) {
@@ -1153,7 +1267,6 @@ void RefreshLiveEntityCounts(void* pPlayer)
             memcpy(&bucketLive, (BYTE*)pPlayer + bucketOff + 2, sizeof(int));
             if (bucketLive < 0 || bucketLive > 10000) bucketLive = 0;
             crateBucketCounts[cid] = bucketLive;
-            if (bucketLive > crateCounts[cid]) crateCounts[cid] = bucketLive;
 
             USHORT curHandle = 0;
             memcpy(&curHandle, (BYTE*)pPlayer + bucketOff, sizeof(USHORT));
@@ -1176,7 +1289,9 @@ void RefreshLiveEntityCounts(void* pPlayer)
                 curHandle = nextHandle;
             }
 
-            if (crateListCounts[cid] > crateCounts[cid]) crateCounts[cid] = crateListCounts[cid];
+            // Per-type count = this player's live crates of this type only.
+            crateCounts[cid] = crateMyCounts[cid];
+            if (crateListCounts[cid] > crateMyCounts[cid]) crateListCounts[cid] = crateMyCounts[cid];
         }
 
         // 4. Cargo Bay count from FUN_004dcad0(pPlayer, 8, 10).
@@ -1201,6 +1316,7 @@ void RefreshLiveEntityCounts(void* pPlayer)
     memcpy(g_liveCrateOwnerCounts, crateOwnerCounts, sizeof(crateOwnerCounts));
     memcpy(g_liveCrateBucketCounts, crateBucketCounts, sizeof(crateBucketCounts));
     memcpy(g_liveCrateListCounts, crateListCounts, sizeof(crateListCounts));
+    memcpy(g_liveCrateMyCounts, crateMyCounts, sizeof(crateMyCounts));
     memcpy(g_liveHardplanSubCounts, hpSubCounts, sizeof(hpSubCounts));
     memcpy(g_liveTechSubCounts, techSubCounts, sizeof(techSubCounts));
     g_totalLiveCrates = totCrates;
@@ -1299,16 +1415,17 @@ void EvaluateAutoMaintainRules(void* pPlayer)
         const auto& rule = g_crateMaintainRules[id];
         if (!rule.enabled || rule.targetCount <= 0) continue;
 
-        // Use only the per-cargo-id count. The raw class-2 scan counts EVERY portable
-        // (hardplan crates, droid crates, ...), so it must not decide this rule: it made
-        // a food crate look present because other crate types were on the station.
-        int currentCount = g_liveCrateCounts[id];
+        // Count only THIS player's live crates of this cargo id:
+        //   - live class-2 crates whose owner handle is the player (g_liveCrateMyCounts).
+        // The owned-list walk double counts (one crate appears in more than one step),
+        // and the engine bucket can hold stored cargo. Both are logged only.
+        int currentCount = g_liveCrateMyCounts[id];
+        LogMsg("[AUTO-CRATE] CargoID %d target=%d count=%d (mine=%d, list=%d, allOwner=%d, bucket=%d)\n",
+            id, rule.targetCount, currentCount, g_liveCrateMyCounts[id],
+            g_liveCrateListCounts[id], g_liveCrateOwnerCounts[id], g_liveCrateBucketCounts[id]);
         if (currentCount < rule.targetCount) {
             int deficit = rule.targetCount - currentCount;
             if (deficit > 10) deficit = 10;
-            LogMsg("[AUTO-CRATE] CargoID %d count=%d (list=%d, class2=%d, bucket=%d) < target=%d -> Spawning %d replacement(s)\n",
-                id, currentCount, g_liveCrateListCounts[id], g_liveCrateOwnerCounts[id],
-                g_liveCrateBucketCounts[id], rule.targetCount, deficit);
 
             // Spread replacement crates over nearby tiles. Two spawns on the same
             // tile often fail, because the first crate already sits there.
@@ -1857,7 +1974,7 @@ void ApplyEnergyFreeze()
 // read in this path, so writing it does nothing. Instead we hook the tree update
 // and make the growth step 10 times bigger.
 // ==============================================================================
-static const float TREE_GROWTH_BOOST = 10.0f;
+// The growth step is multiplied by g_plantGrowthMultiplier (1..10, Misc tab).
 
 void* FindBuildFloatByName(const char* name)
 {
@@ -1894,7 +2011,8 @@ void __fastcall HookedTreeUpdate(int* pTree)
         float maxGrowth = *(float*)((BYTE*)pTree + 0x7A);
         float step = after - before;
         if (step > 0.0f) {
-            float grown = before + step * TREE_GROWTH_BOOST;
+            float mult = (float)ClampInt(g_plantGrowthMultiplier, 1, 10);
+            float grown = before + step * mult;
             if (maxGrowth > 0.0f && grown > maxGrowth) grown = maxGrowth;
             *(float*)((BYTE*)pTree + 0x7E) = grown;
         }
@@ -1937,18 +2055,55 @@ void SetFastPlantGrowth(bool enable)
     }
 
     g_fastPlantGrowth = enable;
-    LogMsg("[PLANTS] Fast plant growth = %s (x%.1f)\n", enable ? "ON" : "OFF", TREE_GROWTH_BOOST);
+    LogMsg("[PLANTS] Fast plant growth = %s (x%d)\n", enable ? "ON" : "OFF",
+        ClampInt(g_plantGrowthMultiplier, 1, 10));
 }
 
 // ==============================================================================
-// Harvest All Biodeck Plants (one click)
+// Count live class-2 (crate) entities. Used to see if a harvest call really
+// creates crates.
+// ==============================================================================
+static int CountLiveCrateEntities(DWORD tableVA)
+{
+    if (tableVA == 0) return 0;
+    DWORD* entitySlots = (DWORD*)tableVA;
+    int count = 0;
+    __try {
+        for (int slot = 1; slot < MAX_ENTITY_SLOTS; slot++) {
+            BYTE* pEnt = (BYTE*)entitySlots[(size_t)slot * 2];
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if ((*(BYTE*)(pEnt + 0x3E) & 0x18) != 0) continue; // destroyed / departing
+            if (GetEntityClassId(pEnt) == 2) count++;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return count;
+}
+
+// ==============================================================================
+// Harvest All Biodeck Plants, spread over many frames
 // This is the same two calls the game makes when a plant is harvested. The
 // player right-click path and the growth-overflow path in FUN_0044cd10 both call
 // FUN_0041c900(plant) to spawn the drop crates for the plant species, then call
 // vtable +0x80(0) to reset the plant (startopia_part_02.txt ~line 15097).
-// We call those two functions directly on every biodeck plant, so the crates
-// appear at once. FUN_0041c900 takes no growth check, so all plants drop.
+//
+// A whole-deck harvest in one frame made far too many crates at once and the
+// game crashed. So the button now only builds a list of plants. The list is
+// worked off one plant per 0.1 s by the game timer. Each plant is wrapped in
+// its own exception handler, so one bad plant cannot stop the rest.
 // ==============================================================================
+static std::vector<void*> g_harvestPlantQueue;
+static bool g_harvestRunActive = false;
+static int  g_harvestCratesBefore = 0;
+static int  g_harvestDone = 0;
+static int  g_harvestFailed = 0;
+static int  g_harvestNotHarvestable = 0;
+static int  g_harvestLogged = 0;
+
+// 1 plant = up to 2 drop crates. 1 plant per 0.1 s is about 20 crates per
+// second, which the engine can handle.
+static const int HARVEST_PLANTS_PER_TICK = 1;
+
 void HarvestAllBiodeckTrees(void* pPlayer)
 {
     if (!IsPlausibleUserPtr(pPlayer)) return;
@@ -1964,11 +2119,16 @@ void HarvestAllBiodeckTrees(void* pPlayer)
         return;
     }
 
-    typedef void(__fastcall* tHarvestPlant)(void* plant);
-    tHarvestPlant harvestPlant = (tHarvestPlant)(g_baseAddress + g_offsets.plantHarvest);
+    g_harvestPlantQueue.clear();
+    g_harvestRunActive = false;
+    g_harvestDone = 0;
+    g_harvestFailed = 0;
+    g_harvestNotHarvestable = 0;
+    g_harvestLogged = 0;
+    g_harvestCratesBefore = CountLiveCrateEntities(tableVA);
 
     DWORD* entitySlots = (DWORD*)tableVA;
-    int harvested = 0;
+    int queued = 0;
     int skipped = 0;
 
     __try {
@@ -1986,22 +2146,105 @@ void HarvestAllBiodeckTrees(void* pPlayer)
             float maxGrowth = *(float*)(pEnt + 0x7A);
             if (!(maxGrowth > 0.0f) || maxGrowth > 100000.0f) { skipped++; continue; }
 
+            // The drop table at 0x007C28F0 holds 21 rows: plant types 0..20
+            // (FUN_0041b920, startopia_part_01.txt ~line 34586). Types above 20
+            // have no row, so skip them.
+            int sub = GetEntitySubTypeId(pEnt, 4);
+            if (sub < 0 || sub > 20) {
+                if (g_harvestNotHarvestable < 8) {
+                    LogMsg("[HARVEST] skip plant type %d (no drop row, table is 0..20)\n", sub);
+                }
+                g_harvestNotHarvestable++;
+                continue;
+            }
+
+            g_harvestPlantQueue.push_back(pEnt);
+            queued++;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[HARVEST] Scan stopped early (exception). %d plant(s) queued.\n", queued);
+    }
+
+    if (queued == 0) {
+        LogMsg("[HARVEST] No harvestable biodeck plants. Not harvestable %d, skipped %d.\n",
+            g_harvestNotHarvestable, skipped);
+        return;
+    }
+
+    g_harvestRunActive = true;
+    LogMsg("[HARVEST] Queued %d plant(s). Not harvestable %d, skipped %d. Live crates %d. One plant every 0.1 s.\n",
+        queued, g_harvestNotHarvestable, skipped, g_harvestCratesBefore);
+}
+
+// Called from the 0.1 s game timer. Harvests one plant per slot of the queue.
+void ProcessHarvestQueue()
+{
+    if (!g_harvestRunActive) return;
+
+    DWORD tableVA = ResolveLiveEntityTableVA();
+    void* pPlayer = *(void**)(g_baseAddress + g_offsets.playerPtr);
+    if (tableVA == 0 || pPlayer == nullptr) {
+        g_harvestPlantQueue.clear();
+        g_harvestRunActive = false;
+        LogMsg("[HARVEST] Stopped: no active map. Harvested %d plant(s).\n", g_harvestDone);
+        return;
+    }
+
+    typedef void(__fastcall* tHarvestPlant)(void* plant);
+    tHarvestPlant harvestPlant = (tHarvestPlant)(g_baseAddress + g_offsets.plantHarvest);
+
+    int batch = 0;
+    while (!g_harvestPlantQueue.empty() && batch < HARVEST_PLANTS_PER_TICK) {
+        BYTE* pEnt = (BYTE*)g_harvestPlantQueue.back();
+        g_harvestPlantQueue.pop_back();
+        batch++;
+
+        __try {
+            // The plant may be gone since the scan. Check it again before use.
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x18) != 0) continue; // destroyed or departing
+            if (GetEntityClassId(pEnt) != 4) continue;
+            if (*(signed char*)(pEnt + 0x3F) != 2) continue;
+
+            int sub = GetEntitySubTypeId(pEnt, 4);
+            if (sub < 0 || sub > 20) continue;   // Drop table has rows 0..20 only
+
+            float maxGrowth = *(float*)(pEnt + 0x7A);
+            if (!(maxGrowth > 0.0f) || maxGrowth > 100000.0f) continue;
+
+            if (g_harvestLogged < 4) {
+                g_harvestLogged++;
+                // Yield table: 16 bytes per plant type at 0x007C28F0 (1.01 only):
+                // { idA, idB, countA, countB }. FUN_0041c900 spawns countA crates
+                // of idA and countB crates of idB (startopia_part_01.txt ~line 35235).
+                const int* y = (const int*)(g_baseAddress + 0x003C28F0 + (size_t)sub * 16);
+                LogMsg("[HARVEST] plant sub=%d growth=%.2f max=%.2f deck=%d -> drop id %d x%d, id %d x%d\n",
+                    sub, *(float*)(pEnt + 0x7E), maxGrowth, (int)*(signed char*)(pEnt + 0x3F),
+                    y[0], y[2], y[1], y[3]);
+            }
+
             harvestPlant(pEnt);
 
             // Engine order: drop the resources first, then reset the plant.
             void** vtable = *(void***)pEnt;
             ((void(__thiscall*)(void*, int))vtable[0x80 / 4])(pEnt, 0);
 
-            harvested++;
+            g_harvestDone++;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_harvestFailed++;
         }
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        LogMsg("[HARVEST] Stopped early (exception) after %d plant(s).\n", harvested);
-        return;
-    }
 
-    LogMsg("[HARVEST] Harvested %d biodeck plant(s), skipped %d. The drop crates spawn at each plant.\n",
-        harvested, skipped);
+    if (g_harvestPlantQueue.empty()) {
+        g_harvestRunActive = false;
+        int cratesAfter = CountLiveCrateEntities(tableVA);
+        LogMsg("[HARVEST] Done. Harvested %d plant(s), failed %d, not harvestable %d. Live crates %d -> %d.\n",
+            g_harvestDone, g_harvestFailed, g_harvestNotHarvestable,
+            g_harvestCratesBefore, cratesAfter);
+    }
 }
 
 // ==============================================================================
@@ -2025,6 +2268,9 @@ void ProcessCommandQueueOnMainThread()
     if (g_forceCensusRefresh || g_lastCensusTickMs == 0) {
         RefreshLiveEntityCounts(pPlayer);
     }
+
+    // Harvest runs a few plants per timer tick, not the whole deck at once.
+    ProcessHarvestQueue();
 
     ModCommand cmd{};
     bool hasCmd = false;
@@ -2795,8 +3041,9 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         CreateWindowA("BUTTON", "Harvest all trees on the biodeck", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
             22, 366, 424, 30, hwnd, (HMENU)IDC_BTN_MISC_HARVEST_ALL, nullptr, nullptr);
         CreateWindowA("STATIC",
-            "Harvests every plant on the biodeck at once. The game drops each\n"
-            "plant's resources as crates at the plant. 1.01 / 1.01b only.",
+            "Harvests every plant on the biodeck. The game drops each plant's\n"
+            "resources as crates. It works through the plants one at a time, so\n"
+            "the game does not get flooded with crates. 1.01 / 1.01b only.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 402, 424, 40, hwnd, (HMENU)IDC_LBL_MISC_HARVEST_NOTE, nullptr, nullptr);
 
         // --- TAB 5: Help/About ---
@@ -3447,6 +3694,12 @@ void RenderImGuiMenuContents()
                     g_peepMaintainRules[i].targetCount = 0;
                 }
             }
+            if (ImGui::Button("Save Peep Maintain Rules to INI", ImVec2(510, 24))) {
+                SaveAutoMaintainToIni();
+            }
+            ImGui::TextWrapped(
+                "Writes the current peep and crate maintain rules to the plugin INI. "
+                "The mod loads them at the next game start.");
 
             ImGui::Spacing();
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f),
@@ -3671,6 +3924,9 @@ void RenderImGuiMenuContents()
                     g_crateMaintainRules[i].targetCount = 0;
                 }
             }
+            if (ImGui::Button("Save Crate Maintain Rules to INI", ImVec2(510, 24))) {
+                SaveAutoMaintainToIni();
+            }
 
             ImGui::Spacing();
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f),
@@ -3803,13 +4059,23 @@ void RenderImGuiMenuContents()
             ImGui::Separator();
             ImGui::Spacing();
 
-            if (ImGui::Checkbox("Plants grow 10x faster (biodeck trees)", &g_fastPlantGrowth)) {
+            if (ImGui::Checkbox("Faster plant growth (biodeck trees)", &g_fastPlantGrowth)) {
                 SetFastPlantGrowth(g_fastPlantGrowth);
             }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120.0f);
+            int growthMult = g_plantGrowthMultiplier;
+            if (ImGui::InputInt("Speed (1-10x)##PlantGrowth", &growthMult, 1, 1)) {
+                g_plantGrowthMultiplier = ClampInt(growthMult, 1, 10);
+                if (g_fastPlantGrowth) SetFastPlantGrowth(true);
+            }
+            if (g_plantGrowthMultiplier < 1) g_plantGrowthMultiplier = 1;
+            if (g_plantGrowthMultiplier > 10) g_plantGrowthMultiplier = 10;
             ImGui::TextWrapped(
-                "Hooks the tree growth update (Tree.cpp) and makes each growth step 10 times "
-                "bigger, so growing trees on the biodeck reach full size faster. Clear the box "
-                "to put the normal growth back. 1.01 / 1.01b only.");
+                "Hooks the tree growth update (Tree.cpp) and makes each growth step faster, "
+                "so growing trees on the biodeck reach full size sooner. Set the speed to 1 for "
+                "normal growth, or up to 10 for the fastest. Clear the box to turn the hook off. "
+                "1.01 / 1.01b only.");
 
             ImGui::Spacing();
             ImGui::Separator();
@@ -3819,8 +4085,9 @@ void RenderImGuiMenuContents()
                 EnqueueCommand({ CMD_HARVEST_ALL_TREES, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
             ImGui::TextWrapped(
-                "Harvests every plant on the biodeck at once. The game drops each plant's "
-                "resources as crates at the plant. 1.01 / 1.01b only.");
+                "Harvests every plant on the biodeck. The game drops each plant's resources as "
+                "crates. It works through the plants one at a time, so the game does not get "
+                "flooded with crates. 1.01 / 1.01b only.");
 
             ImGui::EndTabItem();
         }
