@@ -186,6 +186,7 @@ struct GameOffsets {
     DWORD segFromScratchCost; // DAT_009b5670 "seg_from_scratch_cost" (energy price of a new segment)
     DWORD treeFirstGrowRate;  // DAT_007de5a0 "TREE_FIRST_GROW_RATE" (registered only, not read)
     DWORD treeUpdate;         // FUN_0044cd10 per-tree growth update (tree + 0x7E growth value)
+    DWORD plantHarvest;       // FUN_0041c900 plant harvest drop (same call the player right-click uses)
 };
 
 // Profile 0: Startopia Retail 1.00 (TimeDateStamp: 0x3B1043EA)
@@ -208,7 +209,8 @@ static const GameOffsets OFFSETS_RETAIL_1_00 = {
     0x00000000, // storeCrate (unknown in 1.00)
     0x00000000, // segFromScratchCost (unknown in 1.00)
     0x00000000, // treeFirstGrowRate (unknown in 1.00)
-    0x00000000  // treeUpdate (unknown in 1.00)
+    0x00000000, // treeUpdate (unknown in 1.00)
+    0x00000000  // plantHarvest (unknown in 1.00)
 };
 
 // Profile 1: Startopia 1.01/1.01b (Retail/Steam/GOG) (TimeDateStamp: 0x3B727110)
@@ -231,7 +233,8 @@ static const GameOffsets OFFSETS_STEAM_1_01 = {
     0x0004A460, // FUN_0044a460 (crate -> Cargo Bay store message)
     0x005B5670, // DAT_009b5670 seg_from_scratch_cost (0x009B5670 - 0x00400000)
     0x003DE5A0, // DAT_007de5a0 TREE_FIRST_GROW_RATE (0x007DE5A0 - 0x00400000)
-    0x0004CD10  // FUN_0044cd10 tree growth update (0x0044CD10 - 0x00400000)
+    0x0004CD10, // FUN_0044cd10 tree growth update (0x0044CD10 - 0x00400000)
+    0x0001C900  // FUN_0041c900 plant harvest drop (0x0041C900 - 0x00400000)
 };
 
 // Profile 2: Startopia 1.01.1-b3 (Non-Debug)
@@ -254,7 +257,8 @@ static const GameOffsets OFFSETS_1_01_1_B3 = {
     0x00000000, // storeCrate (unknown in 1.01.1-b3)
     0x00000000, // segFromScratchCost (unknown in 1.01.1-b3)
     0x00000000, // treeFirstGrowRate (unknown in 1.01.1-b3)
-    0x00000000  // treeUpdate (unknown in 1.01.1-b3)
+    0x00000000, // treeUpdate (unknown in 1.01.1-b3)
+    0x00000000  // plantHarvest (unknown in 1.01.1-b3)
 };
 
 // Profile 3: Startopia 1.01.1-b3_debug
@@ -277,7 +281,8 @@ static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
     0x00000000, // storeCrate (unknown in 1.01.1-b3_debug)
     0x00000000, // segFromScratchCost (unknown in 1.01.1-b3_debug)
     0x00000000, // treeFirstGrowRate (unknown in 1.01.1-b3_debug)
-    0x00000000  // treeUpdate (unknown in 1.01.1-b3_debug)
+    0x00000000, // treeUpdate (unknown in 1.01.1-b3_debug)
+    0x00000000  // plantHarvest (unknown in 1.01.1-b3_debug)
 };
 
 // Profile 4: 1.02 Experimental Patch (startopia.exe_5.c)
@@ -300,7 +305,8 @@ static const GameOffsets OFFSETS_1_02_EXP = {
     0x00000000, // storeCrate (unknown in 1.02)
     0x00000000, // segFromScratchCost (unknown in 1.02)
     0x00000000, // treeFirstGrowRate (unknown in 1.02)
-    0x00000000  // treeUpdate (unknown in 1.02)
+    0x00000000, // treeUpdate (unknown in 1.02)
+    0x00000000  // plantHarvest (unknown in 1.02)
 };
 
 GameOffsets g_offsets = OFFSETS_STEAM_1_01;
@@ -1137,12 +1143,14 @@ void RefreshLiveEntityCounts(void* pPlayer)
         for (int cid = 1; cid <= 17; cid++) {
             size_t bucketOff = (size_t)(cid * 5 + 0xB31) * 2;
 
-            // The bucket is { USHORT head, USHORT tail, int liveCount, DWORD flags }
-            // (FUN_004dcad0 / FUN_004dcb70). +4 is the engine's own live count for this
-            // cargo id. It also counts crates that are no longer loose on a deck, so use
-            // it as a second source. A wrong count here makes auto-maintain spawn forever.
+            // The bucket is { USHORT head, int liveCount, DWORD flags } (10 bytes).
+            // The count sits at +2: the engine does `*(int *)(bucket + 2) += 1` when a
+            // crate becomes owned (FUN_004d5830) and `-= 1` when it is released
+            // (FUN_004d59d0), startopia_part_03.txt ~line 52758. The old read at +4 was
+            // the high half of this int and always 0, so the count never moved. This count
+            // is per cargo id and also includes crates inside the Cargo Bay.
             int bucketLive = 0;
-            memcpy(&bucketLive, (BYTE*)pPlayer + bucketOff + 4, sizeof(int));
+            memcpy(&bucketLive, (BYTE*)pPlayer + bucketOff + 2, sizeof(int));
             if (bucketLive < 0 || bucketLive > 10000) bucketLive = 0;
             crateBucketCounts[cid] = bucketLive;
             if (bucketLive > crateCounts[cid]) crateCounts[cid] = bucketLive;
@@ -1291,8 +1299,10 @@ void EvaluateAutoMaintainRules(void* pPlayer)
         const auto& rule = g_crateMaintainRules[id];
         if (!rule.enabled || rule.targetCount <= 0) continue;
 
+        // Use only the per-cargo-id count. The raw class-2 scan counts EVERY portable
+        // (hardplan crates, droid crates, ...), so it must not decide this rule: it made
+        // a food crate look present because other crate types were on the station.
         int currentCount = g_liveCrateCounts[id];
-        if (g_liveCrateOwnerCounts[id] > currentCount) currentCount = g_liveCrateOwnerCounts[id];
         if (currentCount < rule.targetCount) {
             int deficit = rule.targetCount - currentCount;
             if (deficit > 10) deficit = 10;
@@ -1300,9 +1310,13 @@ void EvaluateAutoMaintainRules(void* pPlayer)
                 id, currentCount, g_liveCrateListCounts[id], g_liveCrateOwnerCounts[id],
                 g_liveCrateBucketCounts[id], rule.targetCount, deficit);
 
+            // Spread replacement crates over nearby tiles. Two spawns on the same
+            // tile often fail, because the first crate already sits there.
+            static int s_crateSpawnRotate[18]{};
             for (int i = 0; i < deficit; i++) {
-                int sx = (rule.localX + (i % 6)) & 0x0F;
-                int sy = (rule.localZ + (i / 6)) & 0x1F;
+                int slot = s_crateSpawnRotate[id]++;
+                int sx = (rule.localX + (slot % 6)) & 0x0F;
+                int sy = (rule.localZ + ((slot / 6) % 4)) & 0x1F;
                 EnqueueCommand({
                     CMD_SPAWN_CRATE, 0, (unsigned int)id, 0,
                     sx, sy, rule.deck,
@@ -1927,17 +1941,22 @@ void SetFastPlantGrowth(bool enable)
 }
 
 // ==============================================================================
-// Harvest All Biodeck Trees (one click)
-// The engine harvests a plant inside FUN_0044cd10: when the growth value at
-// tree + 0x7E passes the maximum at tree + 0x7A it calls FUN_0041c900 (drop the
-// plant resources) and then vtable +0x80 (reset the plant). The harvest action
-// body itself (0x0041CA80) is not in the Ghidra dumps, so we do not call it.
-// Instead we push the growth value of every biodeck tree a little past its
-// maximum, and the game's own update does the harvest on the next tick.
+// Harvest All Biodeck Plants (one click)
+// This is the same two calls the game makes when a plant is harvested. The
+// player right-click path and the growth-overflow path in FUN_0044cd10 both call
+// FUN_0041c900(plant) to spawn the drop crates for the plant species, then call
+// vtable +0x80(0) to reset the plant (startopia_part_02.txt ~line 15097).
+// We call those two functions directly on every biodeck plant, so the crates
+// appear at once. FUN_0041c900 takes no growth check, so all plants drop.
 // ==============================================================================
 void HarvestAllBiodeckTrees(void* pPlayer)
 {
     if (!IsPlausibleUserPtr(pPlayer)) return;
+
+    if (g_offsets.plantHarvest == 0) {
+        LogMsg("[HARVEST] No harvest address for this game version.\n");
+        return;
+    }
 
     DWORD tableVA = ResolveLiveEntityTableVA();
     if (tableVA == 0) {
@@ -1945,8 +1964,12 @@ void HarvestAllBiodeckTrees(void* pPlayer)
         return;
     }
 
+    typedef void(__fastcall* tHarvestPlant)(void* plant);
+    tHarvestPlant harvestPlant = (tHarvestPlant)(g_baseAddress + g_offsets.plantHarvest);
+
     DWORD* entitySlots = (DWORD*)tableVA;
-    int marked = 0;
+    int harvested = 0;
+    int skipped = 0;
 
     __try {
         for (int slot = 1; slot < MAX_ENTITY_SLOTS; slot++) {
@@ -1961,18 +1984,24 @@ void HarvestAllBiodeckTrees(void* pPlayer)
             if (*(signed char*)(pEnt + 0x3F) != 2) continue; // Biodeck (deck 2) only
 
             float maxGrowth = *(float*)(pEnt + 0x7A);
-            if (!(maxGrowth > 0.0f) || maxGrowth > 100000.0f) continue;
+            if (!(maxGrowth > 0.0f) || maxGrowth > 100000.0f) { skipped++; continue; }
 
-            *(float*)(pEnt + 0x7E) = maxGrowth + 1.0f;
-            marked++;
+            harvestPlant(pEnt);
+
+            // Engine order: drop the resources first, then reset the plant.
+            void** vtable = *(void***)pEnt;
+            ((void(__thiscall*)(void*, int))vtable[0x80 / 4])(pEnt, 0);
+
+            harvested++;
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
-        LogMsg("[HARVEST] Stopped early (exception) after %d tree(s).\n", marked);
+        LogMsg("[HARVEST] Stopped early (exception) after %d plant(s).\n", harvested);
         return;
     }
 
-    LogMsg("[HARVEST] Marked %d biodeck tree(s). The game harvests them on its next growth tick.\n", marked);
+    LogMsg("[HARVEST] Harvested %d biodeck plant(s), skipped %d. The drop crates spawn at each plant.\n",
+        harvested, skipped);
 }
 
 // ==============================================================================
@@ -2766,8 +2795,8 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         CreateWindowA("BUTTON", "Harvest all trees on the biodeck", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
             22, 366, 424, 30, hwnd, (HMENU)IDC_BTN_MISC_HARVEST_ALL, nullptr, nullptr);
         CreateWindowA("STATIC",
-            "Marks every plant on the biodeck for harvest. The game drops the\n"
-            "resources on its next growth tick. 1.01 / 1.01b only.",
+            "Harvests every plant on the biodeck at once. The game drops each\n"
+            "plant's resources as crates at the plant. 1.01 / 1.01b only.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 402, 424, 40, hwnd, (HMENU)IDC_LBL_MISC_HARVEST_NOTE, nullptr, nullptr);
 
         // --- TAB 5: Help/About ---
@@ -3790,8 +3819,8 @@ void RenderImGuiMenuContents()
                 EnqueueCommand({ CMD_HARVEST_ALL_TREES, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
             ImGui::TextWrapped(
-                "Marks every plant on the biodeck for harvest. The game drops the resources "
-                "on its next growth tick. 1.01 / 1.01b only.");
+                "Harvests every plant on the biodeck at once. The game drops each plant's "
+                "resources as crates at the plant. 1.01 / 1.01b only.");
 
             ImGui::EndTabItem();
         }
