@@ -51,14 +51,23 @@ HFONT   g_uiFont = nullptr;
 bool    g_menuVisible = true;
 bool    g_alwaysOnTop = true;
 bool    g_freeNewSegments = false;
+bool    g_zeroSegmentCost = false;
+bool    g_freezeEnergy = false;
+static int g_savedSegmentCost = -1;
+static int  g_frozenEnergy = 0;
+static int  g_frozenDebt = 0;
+static bool g_freezeEnergyCaptured = false;
+static void* g_frozenPlayer = nullptr;
 static bool g_pluginInitialized = false;
 static RECT g_savedMenuRect = { 35, 35, 580, 650 };
 
 #define GAME_QUEUE_TIMER_ID    0x5A70
 #define GAME_CENSUS_TIMER_ID   0x5A71
+#define GAME_FREEZE_TIMER_ID   0x5A72
 #define CENSUS_REFRESH_MS      15000
 
 void ProcessCommandQueueOnMainThread();
+void ApplyEnergyFreeze();
 void RefreshLiveEntityCounts(void* pPlayer);
 void EvaluateAutoMaintainRules(void* pPlayer);
 void UpdateClassicCountLabels();
@@ -169,6 +178,8 @@ struct GameOffsets {
     DWORD buildSlongsList;
     DWORD buildFloatsList;
     DWORD entityTable;       // Global entity slot array (8 bytes per slot)
+    DWORD storeCrate;        // FUN_0044a460: send crate to the Cargo Bay (droid pickup); 0 = disabled
+    DWORD segFromScratchCost; // DAT_009b5670 "seg_from_scratch_cost" (energy price of a new segment)
 };
 
 // Profile 0: Startopia Retail 1.00 (TimeDateStamp: 0x3B1043EA)
@@ -187,7 +198,9 @@ static const GameOffsets OFFSETS_RETAIL_1_00 = {
     0x005A7C9C, // DAT_009a7c9c
     0x003EB458, // DAT_007eb458
     0x003EB454, // DAT_007eb454
-    0x00000000  // Auto-resolved via FUN_004028c0 pattern / hook
+    0x00000000, // Auto-resolved via FUN_004028c0 pattern / hook
+    0x00000000, // storeCrate (unknown in 1.00)
+    0x00000000  // segFromScratchCost (unknown in 1.00)
 };
 
 // Profile 1: Startopia 1.01/1.01b (Retail/Steam/GOG) (TimeDateStamp: 0x3B727110)
@@ -206,7 +219,9 @@ static const GameOffsets OFFSETS_STEAM_1_01 = {
     0x005B4CD4, // DAT_009b4cd4
     0x003F7D18, // DAT_007f7d18
     0x003F7D14, // DAT_007f7d14
-    0x0040C02C  // DAT_0080c02c (0x0080C02C - 0x00400000)
+    0x0040C02C, // DAT_0080c02c (0x0080C02C - 0x00400000)
+    0x0004A460, // FUN_0044a460 (crate -> Cargo Bay store message)
+    0x005B5670  // DAT_009b5670 seg_from_scratch_cost (0x009B5670 - 0x00400000)
 };
 
 // Profile 2: Startopia 1.01.1-b3 (Non-Debug)
@@ -225,7 +240,9 @@ static const GameOffsets OFFSETS_1_01_1_B3 = {
     0x007E7C2C, // DAT_00be7c2c
     0x0067632C, // DAT_00a7632c
     0x00676330, // DAT_00a76330
-    0x006A306C  // DAT_00aa306c
+    0x006A306C, // DAT_00aa306c
+    0x00000000, // storeCrate (unknown in 1.01.1-b3)
+    0x00000000  // segFromScratchCost (unknown in 1.01.1-b3)
 };
 
 // Profile 3: Startopia 1.01.1-b3_debug
@@ -244,7 +261,9 @@ static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
     0x007F5170, // DAT_00bf5170
     0x0068387C, // DAT_00a8387c
     0x00683880, // DAT_00a83880
-    0x006B05B8  // DAT_00ab05b8
+    0x006B05B8, // DAT_00ab05b8
+    0x00000000, // storeCrate (unknown in 1.01.1-b3_debug)
+    0x00000000  // segFromScratchCost (unknown in 1.01.1-b3_debug)
 };
 
 // Profile 4: 1.02 Experimental Patch (startopia.exe_5.c)
@@ -263,7 +282,9 @@ static const GameOffsets OFFSETS_1_02_EXP = {
     0x00676100, // playerPtr        (DAT_00a76100)
     0x0048C540, // buildSlongsList  (PTR_FUN_0088c540)
     0x0048C588, // buildFloatsList  (PTR_FUN_0088c588)
-    0x0040C02C  // Entity slot table
+    0x0040C02C, // Entity slot table
+    0x00000000, // storeCrate (unknown in 1.02)
+    0x00000000  // segFromScratchCost (unknown in 1.02)
 };
 
 GameOffsets g_offsets = OFFSETS_STEAM_1_01;
@@ -1256,6 +1277,9 @@ LRESULT CALLBACK SubclassGameWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                 EvaluateAutoMaintainRules(pPlayer);
             }
         }
+        else if (wParam == GAME_FREEZE_TIMER_ID) {
+            ApplyEnergyFreeze();
+        }
     }
     return CallWindowProcA(pOriginalGameWndProc, hwnd, uMsg, wParam, lParam);
 }
@@ -1329,6 +1353,7 @@ typedef unsigned int* (__thiscall* tPackCoords)(unsigned int* outPacked, char x,
 typedef unsigned int(__fastcall* tSpawnPeepSP)(int mode, unsigned int* pPackedCoords, unsigned int peepType, unsigned short angle, void* pPlayer, void* pAttr);
 typedef void(__fastcall* tSpawnPeepMP)(int mode, unsigned int* pPackedCoords, int peepType, unsigned int angle, void* pPlayer, int* pAttr);
 typedef unsigned int(__fastcall* tSpawnPortable)(unsigned int* pPackedCoords, unsigned int cargoType, unsigned int angle, void* pPlayer, unsigned int extraData, int flag);
+typedef unsigned int(__fastcall* tStoreCrate)(void* pCrate, void* pPlayer);
 
 unsigned int GetSafePlayerTile(void* pPlayer, int localOffsetX, int localZ, int deck)
 {
@@ -1493,6 +1518,54 @@ void ExecuteSpawnCrate(void* pPlayer, unsigned int cargoTypeId, unsigned int ext
 
     unsigned int res = SpawnPortable(&packedCoord, cargoTypeId, 0, pPlayer, extraData, flag);
     LogMsg("[EXEC-CRATE] SpawnPortable returned: %u\n", res);
+
+    // Hand the new crate to the Cargo Bay the same way the engine does:
+    // FUN_0044a460(crate, pPlayer) posts game message 0xB, and FUN_0044a8a0 puts the crate
+    // into the bay. Then a cargo bot walks out and carries it in.
+    if (g_offsets.storeCrate == 0) {
+        LogMsg("[EXEC-CRATE] Store call skipped: no address for this game build.\n");
+        return;
+    }
+    if (!routedToCargoBay) {
+        LogMsg("[EXEC-CRATE] Store call skipped: no active Cargo Bay.\n");
+        return;
+    }
+
+    __try {
+        DWORD tableVA = ResolveLiveEntityTableVA();
+        if (tableVA == 0) {
+            LogMsg("[EXEC-CRATE] Store call skipped: no entity table.\n");
+            return;
+        }
+
+        DWORD* entitySlots = (DWORD*)tableVA;
+        BYTE* pCrate = nullptr;
+        USHORT h = (USHORT)(res & 0xFFFFU);
+        if (h > 0 && h < MAX_ENTITY_SLOTS) {
+            BYTE* cand = (BYTE*)entitySlots[(size_t)h * 2];
+            if (IsPlausibleUserPtr(cand) && GetEntityClassId(cand) == 2) {
+                pCrate = cand;
+            }
+        }
+        if (pCrate == nullptr) {
+            LogMsg("[EXEC-CRATE] Store call skipped: handle %u is not a crate entity.\n", (unsigned int)h);
+            return;
+        }
+
+        BYTE state = *(BYTE*)(pCrate + 0x29);
+        LogMsg("[EXEC-CRATE] Crate=0x%p | +0x29=0x%02X\n", pCrate, (unsigned int)state);
+        if (state == 0xFF) {
+            LogMsg("[EXEC-CRATE] Store call skipped: crate already claimed (+0x29 == 0xFF).\n");
+            return;
+        }
+
+        auto StoreCrate = (tStoreCrate)(g_baseAddress + g_offsets.storeCrate);
+        unsigned int storeRes = StoreCrate(pCrate, pPlayer);
+        LogMsg("[EXEC-CRATE] Store (FUN_0044a460) returned: %u\n", storeRes);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[EXEC-CRATE] Store call skipped (exception).\n");
+    }
 }
 
 // ==============================================================================
@@ -1683,10 +1756,88 @@ bool MatchesBuildFilter(const BuildVarEntry& entry, int catFilter, const char* s
 }
 
 // ==============================================================================
+// Zero-Cost New Segments
+// The build changer `seg_from_scratch_cost` is a live 32-bit global (DAT_009b5670
+// in 1.01). FUN_004fb3a0 (segment build) compares it with the player's energy and
+// then subtracts it through FUN_004a1970. When the value is 0 the check always
+// passes and 0 energy is taken, so new and repaired segments are free.
+// Missions can load their own value (10000 or 15000), so we keep writing 0.
+// ==============================================================================
+void ApplyZeroSegmentCost()
+{
+    if (g_offsets.segFromScratchCost == 0) return;
+
+    __try {
+        int* pCost = (int*)(g_baseAddress + g_offsets.segFromScratchCost);
+
+        if (g_zeroSegmentCost) {
+            if (g_savedSegmentCost < 0 && *pCost != 0) {
+                g_savedSegmentCost = *pCost;
+                LogMsg("[SEG-COST] Saving original seg_from_scratch_cost = %d\n", g_savedSegmentCost);
+            }
+            if (*pCost != 0) {
+                LogMsg("[SEG-COST] seg_from_scratch_cost %d -> 0 (free segments)\n", *pCost);
+                *pCost = 0;
+            }
+        }
+        else if (g_savedSegmentCost > 0) {
+            LogMsg("[SEG-COST] Restoring seg_from_scratch_cost = %d\n", g_savedSegmentCost);
+            *pCost = g_savedSegmentCost;
+            g_savedSegmentCost = -1;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[SEG-COST] Could not write seg_from_scratch_cost (exception).\n");
+    }
+}
+
+// ==============================================================================
+// Freeze Current Energy
+// The player's spendable energy is the 32-bit value at player + 0x36 (wallet
+// struct at player + 0x2A, field + 0xC; see FUN_004a18d0 and FUN_004a1970 in
+// the 1.01 dump). player + 0x4E is the energy debt. While the box is ticked we
+// copy both values back on a fast timer, so income and expenses change nothing.
+// ==============================================================================
+void SetEnergyFreeze(bool freeze)
+{
+    g_freezeEnergy = freeze;
+    g_freezeEnergyCaptured = false;
+    g_frozenPlayer = nullptr;
+    LogMsg("[FREEZE] Freeze current energy = %d\n", freeze ? 1 : 0);
+}
+
+void ApplyEnergyFreeze()
+{
+    if (!g_freezeEnergy) return;
+
+    void* pPlayer = *(void**)(g_baseAddress + g_offsets.playerPtr);
+    if (pPlayer == nullptr) return;
+
+    __try {
+        if (!g_freezeEnergyCaptured || pPlayer != g_frozenPlayer) {
+            g_frozenEnergy = *(int*)((BYTE*)pPlayer + 0x36);
+            g_frozenDebt = *(int*)((BYTE*)pPlayer + 0x4E);
+            g_frozenPlayer = pPlayer;
+            g_freezeEnergyCaptured = true;
+            LogMsg("[FREEZE] Holding energy at %d (debt %d, pPlayer=0x%p)\n",
+                g_frozenEnergy, g_frozenDebt, pPlayer);
+        }
+        *(int*)((BYTE*)pPlayer + 0x36) = g_frozenEnergy;
+        *(int*)((BYTE*)pPlayer + 0x4E) = g_frozenDebt;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[FREEZE] Could not write the energy field (exception).\n");
+    }
+}
+
+// ==============================================================================
 // Command Queue Execution on Game Main Thread
 // ==============================================================================
 void ProcessCommandQueueOnMainThread()
 {
+    ApplyZeroSegmentCost();
+    ApplyEnergyFreeze();
+
     void* pPlayer = *(void**)(g_baseAddress + g_offsets.playerPtr);
     if (pPlayer == nullptr) {
         std::lock_guard<std::mutex> lock(g_cmdMutex);
@@ -1786,6 +1937,7 @@ enum MenuControlIDs {
     IDC_LBL_NRG_1,
     IDC_LBL_NRG_2,
     IDC_CHK_NRG_FREE_SEGMENTS,
+    IDC_CHK_NRG_FREEZE,
     IDC_BTN_NRG_UNLOCK_ALL_TECH,
     IDC_LBL_NRG_TECH_NOTE,
 
@@ -2229,20 +2381,33 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         CreateWindowA("BUTTON", "-50,000 Energy", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
             314, 100, 132, 32, hwnd, (HMENU)IDC_BTN_NRG_SUB_50K, nullptr, nullptr);
 
+        HWND hChkFreeze = CreateWindowA("BUTTON", "Freeze current energy (income and expenses do not change it)",
+            WS_CHILD | WS_CLIPSIBLINGS | BS_AUTOCHECKBOX,
+            22, 138, 424, 22, hwnd, (HMENU)IDC_CHK_NRG_FREEZE, nullptr, nullptr);
+        SendMessageA(hChkFreeze, BM_SETCHECK, g_freezeEnergy ? BST_CHECKED : BST_UNCHECKED, 0);
+
         CreateWindowA("STATIC", "Custom Energy Amount (Positive or Negative):", WS_CHILD | WS_CLIPSIBLINGS,
-            22, 149, 420, 20, hwnd, (HMENU)IDC_LBL_NRG_2, nullptr, nullptr);
+            22, 169, 420, 20, hwnd, (HMENU)IDC_LBL_NRG_2, nullptr, nullptr);
         CreateWindowA("EDIT", "100000", WS_CHILD | WS_CLIPSIBLINGS | WS_BORDER | ES_AUTOHSCROLL,
-            22, 174, 215, 26, hwnd, (HMENU)IDC_EDIT_NRG_CUSTOM, nullptr, nullptr);
+            22, 194, 215, 26, hwnd, (HMENU)IDC_EDIT_NRG_CUSTOM, nullptr, nullptr);
         CreateWindowA("BUTTON", "Apply Energy", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
-            247, 172, 199, 30, hwnd, (HMENU)IDC_BTN_NRG_APPLY_CUSTOM, nullptr, nullptr);
+            247, 192, 199, 30, hwnd, (HMENU)IDC_BTN_NRG_APPLY_CUSTOM, nullptr, nullptr);
 
         CreateWindowA("BUTTON", "Unlock all tech", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
-            22, 246, 424, 34, hwnd, (HMENU)IDC_BTN_NRG_UNLOCK_ALL_TECH, nullptr, nullptr);
+            22, 266, 424, 34, hwnd, (HMENU)IDC_BTN_NRG_UNLOCK_ALL_TECH, nullptr, nullptr);
         CreateWindowA("STATIC",
             "Discovers @alltech (all theories & blueprints). Note: Avoid using during\n"
             "the Turakken research mission unless you want an instant win.\n"
             "Warning: Modifying tech states may cause unwanted engine behavior.",
-            WS_CHILD | WS_CLIPSIBLINGS, 22, 288, 424, 52, hwnd, (HMENU)IDC_LBL_NRG_TECH_NOTE, nullptr, nullptr);
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 308, 424, 52, hwnd, (HMENU)IDC_LBL_NRG_TECH_NOTE, nullptr, nullptr);
+
+        HWND hChkZeroSeg = CreateWindowA("BUTTON", "Zero-cost new segments (seg_from_scratch_cost = 0)",
+            WS_CHILD | WS_CLIPSIBLINGS | BS_AUTOCHECKBOX,
+            22, 372, 424, 22, hwnd, (HMENU)IDC_CHK_NRG_FREE_SEGMENTS, nullptr, nullptr);
+        SendMessageA(hChkZeroSeg, BM_SETCHECK, g_zeroSegmentCost ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_offsets.segFromScratchCost == 0) {
+            EnableWindow(hChkZeroSeg, FALSE);
+        }
 
         // --- TAB 1: Peeps ---
         CreateWindowA("STATIC", "Peep / Droid Species:", WS_CHILD | WS_CLIPSIBLINGS,
@@ -2509,8 +2674,14 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 EnqueueCommand({ CMD_ADD_ENERGY, val, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
         }
+        else if (id == IDC_CHK_NRG_FREEZE && code == BN_CLICKED) {
+            SetEnergyFreeze(SendMessageA(GetDlgItem(hwnd, IDC_CHK_NRG_FREEZE), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        }
         else if (id == IDC_CHK_NRG_FREE_SEGMENTS && code == BN_CLICKED) {
             g_freeNewSegments = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_NRG_FREE_SEGMENTS), BM_GETCHECK, 0, 0) == BST_CHECKED);
+            g_zeroSegmentCost = g_freeNewSegments;
+            LogMsg("[SEG-COST] Zero-cost new segments = %d\n", g_zeroSegmentCost ? 1 : 0);
+            ApplyZeroSegmentCost();
         }
         else if (id == IDC_BTN_NRG_UNLOCK_ALL_TECH && code == BN_CLICKED) {
             EnqueueCommand({ CMD_UNLOCK_ALL_TECH, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
@@ -2863,6 +3034,11 @@ void RenderImGuiMenuContents()
             }
 
             ImGui::Spacing();
+            if (ImGui::Checkbox("Freeze current energy (income and expenses do not change it)", &g_freezeEnergy)) {
+                SetEnergyFreeze(g_freezeEnergy);
+            }
+
+            ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
 
@@ -2888,6 +3064,21 @@ void RenderImGuiMenuContents()
             ImGui::Spacing();
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f),
                 "Warning: Modifying tech or simulation states may cause unwanted engine behavior.");
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            if (g_offsets.segFromScratchCost == 0) {
+                ImGui::TextDisabled("Zero-cost new segments: not supported on this game build (address unknown).");
+            }
+            else {
+                ImGui::Checkbox("Zero-cost new segments", &g_zeroSegmentCost);
+                ImGui::TextWrapped(
+                    "Sets the build changer seg_from_scratch_cost to 0, so new and repaired "
+                    "segments cost no energy. The game may reset the price on mission events; "
+                    "the mod writes 0 again. Clear the box to put the old price back.");
+            }
 
             ImGui::EndTabItem();
         }
@@ -3566,6 +3757,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
             pOriginalGameWndProc = (WNDPROC)SetWindowLongPtrA(g_gameHwnd, GWLP_WNDPROC, (LONG_PTR)SubclassGameWndProc);
             SetTimer(g_gameHwnd, GAME_QUEUE_TIMER_ID, 100, nullptr);
             SetTimer(g_gameHwnd, GAME_CENSUS_TIMER_ID, CENSUS_REFRESH_MS, nullptr);
+            SetTimer(g_gameHwnd, GAME_FREEZE_TIMER_ID, 10, nullptr);
         }
         LogMsg("Attached paced command queue (100ms) & census timer (15s) to HWND: 0x%p\n", g_gameHwnd);
     }
