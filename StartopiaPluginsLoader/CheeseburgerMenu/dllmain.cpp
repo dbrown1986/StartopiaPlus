@@ -51,14 +51,33 @@ HFONT   g_uiFont = nullptr;
 bool    g_menuVisible = true;
 bool    g_alwaysOnTop = true;
 bool    g_freeNewSegments = false;
+bool    g_zeroSegmentCost = false;
+bool    g_freezeEnergy = false;
+bool    g_disableCrateRot = false;
+static float g_savedCrateRotRate = -1.0f;
+static int g_savedSegmentCost = -1;
+static int  g_frozenEnergy = 0;
+static int  g_frozenDebt = 0;
+static bool g_freezeEnergyCaptured = false;
+static void* g_frozenPlayer = nullptr;
+static bool  g_fastPlantGrowth = false;
+static int   g_plantGrowthMultiplier = 10;   // 1..10, chosen in the Misc tab
+typedef void(__fastcall* TreeUpdateFn)(int* pTree);
+static TreeUpdateFn g_pOriginalTreeUpdate = nullptr;
 static bool g_pluginInitialized = false;
 static RECT g_savedMenuRect = { 35, 35, 580, 650 };
 
 #define GAME_QUEUE_TIMER_ID    0x5A70
 #define GAME_CENSUS_TIMER_ID   0x5A71
+#define GAME_FREEZE_TIMER_ID   0x5A72
 #define CENSUS_REFRESH_MS      15000
 
+int ClampInt(int val, int minVal, int maxVal);
+void LoadAutoMaintainFromIni();
+void SaveAutoMaintainToIni();
 void ProcessCommandQueueOnMainThread();
+void ApplyEnergyFreeze();
+void SetFastPlantGrowth(bool enable);
 void RefreshLiveEntityCounts(void* pPlayer);
 void EvaluateAutoMaintainRules(void* pPlayer);
 void UpdateClassicCountLabels();
@@ -169,6 +188,11 @@ struct GameOffsets {
     DWORD buildSlongsList;
     DWORD buildFloatsList;
     DWORD entityTable;       // Global entity slot array (8 bytes per slot)
+    DWORD storeCrate;        // FUN_0044a460: send crate to the Cargo Bay (droid pickup); 0 = disabled
+    DWORD segFromScratchCost; // DAT_009b5670 "seg_from_scratch_cost" (energy price of a new segment)
+    DWORD treeFirstGrowRate;  // DAT_007de5a0 "TREE_FIRST_GROW_RATE" (registered only, not read)
+    DWORD treeUpdate;         // FUN_0044cd10 per-tree growth update (tree + 0x7E growth value)
+    DWORD plantHarvest;       // FUN_0041c900 plant harvest drop (same call the player right-click uses)
 };
 
 // Profile 0: Startopia Retail 1.00 (TimeDateStamp: 0x3B1043EA)
@@ -187,7 +211,12 @@ static const GameOffsets OFFSETS_RETAIL_1_00 = {
     0x005A7C9C, // DAT_009a7c9c
     0x003EB458, // DAT_007eb458
     0x003EB454, // DAT_007eb454
-    0x00000000  // Auto-resolved via FUN_004028c0 pattern / hook
+    0x00000000, // Auto-resolved via FUN_004028c0 pattern / hook
+    0x00000000, // storeCrate (unknown in 1.00)
+    0x00000000, // segFromScratchCost (unknown in 1.00)
+    0x00000000, // treeFirstGrowRate (unknown in 1.00)
+    0x00000000, // treeUpdate (unknown in 1.00)
+    0x00000000  // plantHarvest (unknown in 1.00)
 };
 
 // Profile 1: Startopia 1.01/1.01b (Retail/Steam/GOG) (TimeDateStamp: 0x3B727110)
@@ -206,7 +235,12 @@ static const GameOffsets OFFSETS_STEAM_1_01 = {
     0x005B4CD4, // DAT_009b4cd4
     0x003F7D18, // DAT_007f7d18
     0x003F7D14, // DAT_007f7d14
-    0x0040C02C  // DAT_0080c02c (0x0080C02C - 0x00400000)
+    0x0040C02C, // DAT_0080c02c (0x0080C02C - 0x00400000)
+    0x0004A460, // FUN_0044a460 (crate -> Cargo Bay store message)
+    0x005B5670, // DAT_009b5670 seg_from_scratch_cost (0x009B5670 - 0x00400000)
+    0x003DE5A0, // DAT_007de5a0 TREE_FIRST_GROW_RATE (0x007DE5A0 - 0x00400000)
+    0x0004CD10, // FUN_0044cd10 tree growth update (0x0044CD10 - 0x00400000)
+    0x0001C900  // FUN_0041c900 plant harvest drop (0x0041C900 - 0x00400000)
 };
 
 // Profile 2: Startopia 1.01.1-b3 (Non-Debug)
@@ -225,7 +259,12 @@ static const GameOffsets OFFSETS_1_01_1_B3 = {
     0x007E7C2C, // DAT_00be7c2c
     0x0067632C, // DAT_00a7632c
     0x00676330, // DAT_00a76330
-    0x006A306C  // DAT_00aa306c
+    0x006A306C, // DAT_00aa306c
+    0x00000000, // storeCrate (unknown in 1.01.1-b3)
+    0x00000000, // segFromScratchCost (unknown in 1.01.1-b3)
+    0x00000000, // treeFirstGrowRate (unknown in 1.01.1-b3)
+    0x00000000, // treeUpdate (unknown in 1.01.1-b3)
+    0x00000000  // plantHarvest (unknown in 1.01.1-b3)
 };
 
 // Profile 3: Startopia 1.01.1-b3_debug
@@ -244,7 +283,12 @@ static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
     0x007F5170, // DAT_00bf5170
     0x0068387C, // DAT_00a8387c
     0x00683880, // DAT_00a83880
-    0x006B05B8  // DAT_00ab05b8
+    0x006B05B8, // DAT_00ab05b8
+    0x00000000, // storeCrate (unknown in 1.01.1-b3_debug)
+    0x00000000, // segFromScratchCost (unknown in 1.01.1-b3_debug)
+    0x00000000, // treeFirstGrowRate (unknown in 1.01.1-b3_debug)
+    0x00000000, // treeUpdate (unknown in 1.01.1-b3_debug)
+    0x00000000  // plantHarvest (unknown in 1.01.1-b3_debug)
 };
 
 // Profile 4: 1.02 Experimental Patch (startopia.exe_5.c)
@@ -263,7 +307,12 @@ static const GameOffsets OFFSETS_1_02_EXP = {
     0x00676100, // playerPtr        (DAT_00a76100)
     0x0048C540, // buildSlongsList  (PTR_FUN_0088c540)
     0x0048C588, // buildFloatsList  (PTR_FUN_0088c588)
-    0x0040C02C  // Entity slot table
+    0x0040C02C, // Entity slot table
+    0x00000000, // storeCrate (unknown in 1.02)
+    0x00000000, // segFromScratchCost (unknown in 1.02)
+    0x00000000, // treeFirstGrowRate (unknown in 1.02)
+    0x00000000, // treeUpdate (unknown in 1.02)
+    0x00000000  // plantHarvest (unknown in 1.02)
 };
 
 GameOffsets g_offsets = OFFSETS_STEAM_1_01;
@@ -427,6 +476,8 @@ void LoadOrCreateIniConfig()
     g_config.showMenuOnStart = ParseIniBool(buf, true);
 
     g_menuVisible = g_config.showMenuOnStart;
+
+    LoadAutoMaintainFromIni();
 }
 
 // ==============================================================================
@@ -726,17 +777,196 @@ static std::mutex        g_maintainMutex;
 
 static int g_livePeepResidentCounts[24]{};
 static int g_livePeepVisitorCounts[24]{};
+// Engine per-species owned Peep count: pPlayer + sp*10 + 0x1AE1D + 2.
+// FUN_004f3ee0 ("Normal_Peep_Count") sums these exact ints
+// (0x1AE51 = 5*10 + 0x1AE1D + 2), so this is the game's own number.
+static int g_livePeepOwnedCounts[24]{};
+
+// Dead-man switch for auto-maintain: after a spawn, remember the count.
+// If the count did not rise at the next check, do not spawn again.
+static bool g_peepSpawnBaselineValid[24]{};
+static int  g_peepSpawnBaselineCount[24]{};
+static bool g_peepSpawnPaused[24]{};
+static bool g_crateSpawnBaselineValid[18]{};
+static int  g_crateSpawnBaselineCount[18]{};
+static bool g_crateSpawnPaused[18]{};
 static int g_totalLiveResidents = 0;
 static int g_totalLiveVisitors = 0;
 
 static int g_liveCrateCounts[18]{};
+static int g_liveCrateOwnerCounts[18]{};
+static int g_liveCrateBucketCounts[18]{};
+static int g_liveCrateListCounts[18]{};
+static int g_liveCrateMyCounts[18]{};   // Live class-2 crates whose owner handle is this player
 static int g_liveHardplanSubCounts[45]{};
 static int g_liveTechSubCounts[165]{};
 static int g_totalLiveCrates = 0;
 static bool g_hasActiveCargoBay = false;
 
+// ==============================================================================
+// Peep Moods (the ATTRIBUTE MODIFIER DATA table in `moods.txt`)
+// ==============================================================================
+// FUN_004bcfa0 (startopia_part_03.txt) fills nine floats at `peep + 0x186`:
+//   `0x186 + index * 4`, index 0..8, each clamped to 0..10000 by FUN_004bde10.
+// The mood file lists the attributes in this exact order (`moods in00.txt`, line 30):
+//   mind, body, soul, love, nourishment, sleep, fun, toilet, drunkness
+// FUN_004bdd00 (startopia_part_03.txt) confirms the offsets:
+//   body   = +0x18A   love = +0x192   nourishment = +0x196
+//   sleep  = +0x19A   fun  = +0x19E   toilet      = +0x1A2
+//   soul   = +0x18E   mind = +0x186   (drunkness = +0x1A6)
+static const int PEEP_MOOD_COUNT = 9;
+static const int PEEP_MOOD_OFFSET = 0x186;   // nine floats, 0..10000
+static const int PEEP_MOOD_MAX = 10000;
+static const char* const g_moodLabels[PEEP_MOOD_COUNT] = {
+    "Mind", "Body", "Soul", "Love", "Nourishment", "Sleep", "Fun", "Toilet", "Drunkness"
+};
+
+// Live Peep list for the Moods tab, rebuilt by the census on the game thread.
+struct MoodPeepEntry {
+    DWORD ptr;
+    int species;
+    bool resident;
+};
+static const int MOOD_PEEP_LIST_MAX = 512;
+static MoodPeepEntry g_moodPeepList[MOOD_PEEP_LIST_MAX]{};
+static int g_moodPeepListCount = 0;
+
+// Read-back values for the UI (filled on the game thread).
+static int g_moodReadValues[PEEP_MOOD_COUNT]{};
+static volatile bool g_moodReadReady = false;
+
+// "Keep applied": the game thread rewrites these values at a slow pace.
+// A 500 ms rewrite made a busy station (about 330 Peeps) stop responding,
+// so the default is now 3 s and the user can pick a faster or slower rate.
+static bool g_moodLockEnabled = false;
+static int  g_moodLockTarget = 0;      // 0 = all residents, 1 = all visitors, 2 = one Peep
+static DWORD g_moodLockPeep = 0;
+static int  g_moodLockValues[PEEP_MOOD_COUNT]{};
+static DWORD g_moodLockTickMs = 0;
+static DWORD g_moodLockIntervalMs = 3000;
+
+// Rates offered in both menus for the "Keep applied" rewrite.
+static const int MOOD_RATE_COUNT = 5;
+static const DWORD kMoodRates[MOOD_RATE_COUNT] = { 1000, 2000, 3000, 5000, 10000 };
+static const char* const kMoodRateLabels[MOOD_RATE_COUNT] = {
+    "Every 1 s", "Every 2 s", "Every 3 s", "Every 5 s", "Every 10 s"
+};
+
+static int MoodRateIndex(DWORD ms)
+{
+    int best = 2; // 3 s
+    DWORD bestDiff = 0xFFFFFFFFu;
+    for (int i = 0; i < MOOD_RATE_COUNT; i++) {
+        DWORD diff = (ms > kMoodRates[i]) ? (ms - kMoodRates[i]) : (kMoodRates[i] - ms);
+        if (diff < bestDiff) { bestDiff = diff; best = i; }
+    }
+    return best;
+}
+
+static const char* PeepSpeciesLabel(int speciesId)
+{
+    static char fallback[48];
+    for (int i = 0; i < PEEP_CATALOG_COUNT; i++) {
+        if ((int)g_peepCatalog[i].id == speciesId) return g_peepCatalog[i].label;
+    }
+    sprintf_s(fallback, "Species %d", speciesId);
+    return fallback;
+}
+
 static DWORD g_lastCensusTickMs = 0;
 static bool  g_forceCensusRefresh = true;
+
+// ==============================================================================
+// Save / load the preferred auto-maintain numbers
+// The Save button in the Peeps and Crates tabs writes the current rules to the
+// plugin INI. The DLL loads them again at the next game start.
+// ==============================================================================
+void LoadAutoMaintainFromIni()
+{
+    if (g_iniPath[0] == 0) return;
+
+    char key[32]{};
+    char buf[192]{};
+
+    for (int i = 0; i < 24; i++) {
+        sprintf_s(key, "Peep%d", i);
+        buf[0] = '\0';
+        GetPrivateProfileStringA("AutoMaintain", key, "", buf, sizeof(buf), g_iniPath);
+        if (buf[0] == '\0') continue;
+
+        int en = 0, target = 0, x = 6, z = 6, deck = 0, res = 1, sk = 5, de = 5, lo = 5;
+        if (sscanf_s(buf, "%d,%d,%d,%d,%d,%d,%d,%d,%d",
+            &en, &target, &x, &z, &deck, &res, &sk, &de, &lo) != 9) continue;
+
+        PeepMaintainRule& r = g_peepMaintainRules[i];
+        r.enabled = (en != 0);
+        r.targetCount = ClampInt(target, 0, 999);
+        r.localX = ClampInt(x, 0, 15);
+        r.localZ = ClampInt(z, 0, 31);
+        r.deck = ClampInt(deck, 0, 2);
+        r.resident = (res != 0);
+        r.skill = (unsigned char)ClampInt(sk, 0, 5);
+        r.dedication = (unsigned char)ClampInt(de, 0, 5);
+        r.loyalty = (unsigned char)ClampInt(lo, 0, 5);
+    }
+
+    for (int i = 1; i < 18; i++) {
+        sprintf_s(key, "Crate%d", i);
+        buf[0] = '\0';
+        GetPrivateProfileStringA("AutoMaintain", key, "", buf, sizeof(buf), g_iniPath);
+        if (buf[0] == '\0') continue;
+
+        int en = 0, target = 0, x = 8, z = 6, deck = 0;
+        if (sscanf_s(buf, "%d,%d,%d,%d,%d", &en, &target, &x, &z, &deck) != 5) continue;
+
+        CrateMaintainRule& r = g_crateMaintainRules[i];
+        r.enabled = (en != 0);
+        r.targetCount = ClampInt(target, 0, 999);
+        r.localX = ClampInt(x, 0, 15);
+        r.localZ = ClampInt(z, 0, 31);
+        r.deck = ClampInt(deck, 0, 2);
+    }
+
+    g_forceCensusRefresh = true;
+    LogMsg("[INI] Loaded saved auto-maintain rules.\n");
+}
+
+void SaveAutoMaintainToIni()
+{
+    if (g_iniPath[0] == 0) {
+        LogMsg("[INI] No INI path, auto-maintain rules not saved.\n");
+        return;
+    }
+
+    char key[32]{};
+    char buf[192]{};
+    int saved = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_maintainMutex);
+
+        for (int i = 0; i < 24; i++) {
+            const PeepMaintainRule& r = g_peepMaintainRules[i];
+            sprintf_s(buf, "%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                r.enabled ? 1 : 0, r.targetCount, r.localX, r.localZ, r.deck,
+                r.resident ? 1 : 0, (int)r.skill, (int)r.dedication, (int)r.loyalty);
+            sprintf_s(key, "Peep%d", i);
+            WritePrivateProfileStringA("AutoMaintain", key, buf, g_iniPath);
+            saved++;
+        }
+
+        for (int i = 1; i < 18; i++) {
+            const CrateMaintainRule& r = g_crateMaintainRules[i];
+            sprintf_s(buf, "%d,%d,%d,%d,%d",
+                r.enabled ? 1 : 0, r.targetCount, r.localX, r.localZ, r.deck);
+            sprintf_s(key, "Crate%d", i);
+            WritePrivateProfileStringA("AutoMaintain", key, buf, g_iniPath);
+            saved++;
+        }
+    }
+
+    LogMsg("[INI] Saved %d auto-maintain rule(s) to %s\n", saved, g_iniPath);
+}
 
 // Fast non-VirtualQuery pointer sanity check (for hot-path SEH-guarded loops)
 // Startopia's pool allocator packs entities at arbitrary byte alignments (non-4-byte aligned),
@@ -796,7 +1026,11 @@ int ReadIntGetterFromVTable(BYTE* pEnt, int vtableByteOffset)
 // ==============================================================================
 // Global Entity Table Helpers (Verified against FUN_004028c0 / FUN_004328c0)
 // ==============================================================================
-static constexpr int MAX_ENTITY_SLOTS = 8192;
+// The engine entity pool holds 0x9C41 (40001) handles. FUN_0049a0b0 allocates
+// them and FUN_0049a590 walks the whole pool with `uVar4 < 0x9c41`. The old
+// limit of 8192 hid every crate and plant that got a high handle, so the
+// counters read 0 and the harvest found no plants.
+static constexpr int MAX_ENTITY_SLOTS = 40001;
 static DWORD g_resolvedEntityTableVA = 0;
 static bool  g_entityTableChecked = false;
 
@@ -1028,12 +1262,40 @@ void RefreshLiveEntityCounts(void* pPlayer)
     int totVis = 0;
 
     int crateCounts[18]{};
+    int crateOwnerCounts[18]{};
+    int crateBucketCounts[18]{};
+    int crateListCounts[18]{};
+    int crateMyCounts[18]{};
+
+    // Crate owner handle sits at crate + 0x16 and holds the owner's handle
+    // (`*(short *)(this + 0x16) = param_1[5]` in FUN_004d5830). The player's own
+    // handle is pPlayer + 0x14. This lets us count only THIS player's crates of
+    // one cargo id, instead of every crate on the station.
+    USHORT myPlayerHandle = 0;
+    memcpy(&myPlayerHandle, (BYTE*)pPlayer + 0x14, sizeof(USHORT));
+    int peepOwnedCounts[24]{};
     int hpSubCounts[45]{};
     int techSubCounts[165]{};
     int totCrates = 0;
+    int class2Total = 0;
+    int crateMyTotal = 0;
     bool foundCargoBay = false;
 
+    MoodPeepEntry moodPeeps[MOOD_PEEP_LIST_MAX]{};
+    int moodPeepCount = 0;
+
     __try {
+        // 0. Read the engine's own per-species owned Peep count.
+        //    FUN_004f3ee0 sums `pPlayer + sp*10 + 0x1AE1D + 2` for species 5..22
+        //    (startopia_part_04.txt ~line 23824). This number moves as soon as a
+        //    spawn finishes, so auto-maintain can trust it.
+        for (int sp = 1; sp <= 23; sp++) {
+            int owned = 0;
+            memcpy(&owned, (BYTE*)pPlayer + sp * 10 + 0x1AE1D + 2, sizeof(int));
+            if (owned < 0 || owned > 10000) owned = 0;
+            peepOwnedCounts[sp] = owned;
+        }
+
         // 1 & 2. Single authoritative scan of the global entity slot table (`DAT_0080c02c`) for all
         //        active Peeps & Droids (entClass == 1):
         //        - Do NOT walk `pPlayer + sp * 10 + 0x1AE1D` via `+0x20`, because `+0x20` is the
@@ -1048,10 +1310,30 @@ void RefreshLiveEntityCounts(void* pPlayer)
         for (int slot = 1; slot < MAX_ENTITY_SLOTS; slot++) {
             BYTE* pEnt = (BYTE*)entitySlots[(size_t)slot * 2];
             if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x200)) continue; // stale table slot
 
             BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
             if ((stateFlags & 0x10) != 0) continue; // Destroyed / free slot
             if ((stateFlags & 0x08) != 0) continue; // Departing / boarded ship
+
+            if (GetEntityClassId(pEnt) == 2) {
+                // Crate count by type, for this player only. The owner handle is at
+                // crate + 0x16 (FUN_004d5750/FUN_004d5830 copy the owner's handle from
+                // owner + 0x14 into it). Crates that leave the player's owned list (a
+                // droid carries one, or it sits in the Cargo Bay) still have this owner
+                // handle, so they are still counted. Other companies' crates are not.
+                class2Total++;
+                int cid = GetEntitySubTypeId(pEnt, 2);
+                if (cid >= 1 && cid <= 17) {
+                    crateOwnerCounts[cid]++;
+                    USHORT ownerHandle = 0;
+                    memcpy(&ownerHandle, pEnt + 0x16, sizeof(USHORT));
+                    if (myPlayerHandle != 0 && ownerHandle == myPlayerHandle) {
+                        crateMyCounts[cid]++;
+                        crateMyTotal++;
+                    }
+                }
+            }
 
             if (GetEntityClassId(pEnt) == 1) {
                 signed char deck = *(signed char*)(pEnt + 0x3F);
@@ -1064,6 +1346,13 @@ void RefreshLiveEntityCounts(void* pPlayer)
                     // it on fire). The owner handle (`peep + 0x16`) is NOT a hire flag, because
                     // the spawn call gives every Peep the spawning player as owner.
                     bool isHired = IsPeepHired(pEnt);
+
+                    if (moodPeepCount < MOOD_PEEP_LIST_MAX) {
+                        MoodPeepEntry& me = moodPeeps[moodPeepCount++];
+                        me.ptr = (DWORD)pEnt;
+                        me.species = sp;
+                        me.resident = isHired;
+                    }
 
                     if (isHired) {
                         resCounts[sp]++;
@@ -1081,6 +1370,18 @@ void RefreshLiveEntityCounts(void* pPlayer)
         //    - Head handle at `(cargoId * 5 + 0xB31) * 2` (USHORT), next handle at `pEnt + 0x20` (USHORT)
         for (int cid = 1; cid <= 17; cid++) {
             size_t bucketOff = (size_t)(cid * 5 + 0xB31) * 2;
+
+            // The bucket is { USHORT head, int liveCount, DWORD flags } (10 bytes).
+            // The count sits at +2: the engine does `*(int *)(bucket + 2) += 1` when a
+            // crate becomes owned (FUN_004d5830) and `-= 1` when it is released
+            // (FUN_004d59d0), startopia_part_03.txt ~line 52758. The old read at +4 was
+            // the high half of this int and always 0, so the count never moved. This count
+            // is per cargo id and also includes crates inside the Cargo Bay.
+            int bucketLive = 0;
+            memcpy(&bucketLive, (BYTE*)pPlayer + bucketOff + 2, sizeof(int));
+            if (bucketLive < 0 || bucketLive > 10000) bucketLive = 0;
+            crateBucketCounts[cid] = bucketLive;
+
             USHORT curHandle = 0;
             memcpy(&curHandle, (BYTE*)pPlayer + bucketOff, sizeof(USHORT));
             int guard = 0;
@@ -1091,7 +1392,7 @@ void RefreshLiveEntityCounts(void* pPlayer)
                 memcpy(&nextHandle, pEnt + 0x20, sizeof(USHORT));
                 BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
                 if ((stateFlags & 0x10) == 0 && GetEntityClassId(pEnt) == 2) {
-                    crateCounts[cid]++;
+                    crateListCounts[cid]++;
                     totCrates++;
                     USHORT subTypeId = *(USHORT*)(pEnt + 0xDE);
                     if (subTypeId == 0) subTypeId = *(USHORT*)(pEnt + 0xE0);
@@ -1101,6 +1402,13 @@ void RefreshLiveEntityCounts(void* pPlayer)
                 if (nextHandle == curHandle) break;
                 curHandle = nextHandle;
             }
+
+            // Per-type count for the menu and the auto-maintain rule.
+            // The engine bucket at +2 (FUN_004dcad0 + FUN_004d5980) is the exact
+            // player-owned number and also counts crates inside the Cargo Bay.
+            // Use it when it is bigger than the live scan.
+            crateCounts[cid] = crateMyCounts[cid];
+            if (crateBucketCounts[cid] > crateCounts[cid]) crateCounts[cid] = crateBucketCounts[cid];
         }
 
         // 4. Cargo Bay count from FUN_004dcad0(pPlayer, 8, 10).
@@ -1116,12 +1424,20 @@ void RefreshLiveEntityCounts(void* pPlayer)
 
     g_hasActiveCargoBay = foundCargoBay;
 
+    memcpy(g_moodPeepList, moodPeeps, sizeof(MoodPeepEntry) * (size_t)moodPeepCount);
+    g_moodPeepListCount = moodPeepCount;
+
     memcpy(g_livePeepResidentCounts, resCounts, sizeof(resCounts));
     memcpy(g_livePeepVisitorCounts, visCounts, sizeof(visCounts));
+    memcpy(g_livePeepOwnedCounts, peepOwnedCounts, sizeof(peepOwnedCounts));
     g_totalLiveResidents = totRes;
     g_totalLiveVisitors = totVis;
 
     memcpy(g_liveCrateCounts, crateCounts, sizeof(crateCounts));
+    memcpy(g_liveCrateOwnerCounts, crateOwnerCounts, sizeof(crateOwnerCounts));
+    memcpy(g_liveCrateBucketCounts, crateBucketCounts, sizeof(crateBucketCounts));
+    memcpy(g_liveCrateListCounts, crateListCounts, sizeof(crateListCounts));
+    memcpy(g_liveCrateMyCounts, crateMyCounts, sizeof(crateMyCounts));
     memcpy(g_liveHardplanSubCounts, hpSubCounts, sizeof(hpSubCounts));
     memcpy(g_liveTechSubCounts, techSubCounts, sizeof(techSubCounts));
     g_totalLiveCrates = totCrates;
@@ -1130,8 +1446,13 @@ void RefreshLiveEntityCounts(void* pPlayer)
     if (!s_loggedFirstCensus && (totRes + totVis) > 0) {
         s_loggedFirstCensus = true;
         int enginePeepTotal = *(int*)((BYTE*)pPlayer + 0x15CE);
-        LogMsg("[CENSUS-DIAG] pPlayer=0x%p | Res=%d Vis=%d (EnginePeepCount=%d) Crates=%d CargoBay=%d\n",
-            pPlayer, totRes, totVis, enginePeepTotal, totCrates, foundCargoBay ? 1 : 0);
+        int ownedSum = 0;
+        for (int sp = 5; sp <= 22; sp++) ownedSum += peepOwnedCounts[sp];
+        int bucketTotal = 0;
+        for (int cid = 1; cid <= 17; cid++) bucketTotal += crateBucketCounts[cid];
+        LogMsg("[CENSUS-DIAG] pPlayer=0x%p | Res=%d Vis=%d (EnginePeepCount=%d OwnedSum=%d) Crates=%d Class2=%d BucketTotal=%d MyCrates=%d CargoBay=%d\n",
+            pPlayer, totRes, totVis, enginePeepTotal, ownedSum, totCrates, class2Total,
+            bucketTotal, crateMyTotal, foundCargoBay ? 1 : 0);
     }
 
     g_lastCensusTickMs = GetTickCount();
@@ -1150,7 +1471,10 @@ enum CommandType {
     CMD_UNLOCK_ALL_TECH,
     CMD_SPAWN_PEEP,
     CMD_SPAWN_CRATE,
-    CMD_REFRESH_CENSUS
+    CMD_REFRESH_CENSUS,
+    CMD_HARVEST_ALL_TREES,
+    CMD_SET_MOODS,
+    CMD_READ_MOODS
 };
 
 struct ModCommand {
@@ -1166,6 +1490,7 @@ struct ModCommand {
     unsigned char dedication;
     unsigned char loyalty;
     int batchSlotIndex;
+    int moodValues[9];
 };
 
 std::queue<ModCommand> g_cmdQueue;
@@ -1194,12 +1519,37 @@ void EvaluateAutoMaintainRules(void* pPlayer)
         const auto& rule = g_peepMaintainRules[id];
         if (!rule.enabled || rule.targetCount <= 0) continue;
 
-        int currentCount = g_livePeepResidentCounts[id];
-        if (currentCount < rule.targetCount) {
+        // Use the larger of the entity scan and the engine owned count, so a
+        // stale scan can never make the mod spawn without end.
+        int scanCount = g_livePeepResidentCounts[id];
+        int ownedCount = g_livePeepOwnedCounts[id];
+        int currentCount = ownedCount > scanCount ? ownedCount : scanCount;
+
+        if (currentCount >= rule.targetCount) {
+            g_peepSpawnBaselineValid[id] = false;
+            g_peepSpawnPaused[id] = false;
+            continue;
+        }
+
+        // Dead-man switch: if the count did not rise after the last spawn,
+        // stop and log once. This stops endless spawning.
+        if (g_peepSpawnBaselineValid[id] && currentCount <= g_peepSpawnBaselineCount[id]) {
+            if (!g_peepSpawnPaused[id]) {
+                g_peepSpawnPaused[id] = true;
+                LogMsg("[AUTO-PEEP] ID %d count=%d (scan=%d owned=%d) did not rise after the last spawn. Auto-maintain paused for this species.\n",
+                    id, currentCount, scanCount, ownedCount);
+            }
+            continue;
+        }
+        g_peepSpawnPaused[id] = false;
+
+        {
             int deficit = rule.targetCount - currentCount;
             if (deficit > 10) deficit = 10;
-            LogMsg("[AUTO-PEEP] ID %d count=%d < target=%d -> Spawning %d replacement(s)\n",
-                id, currentCount, rule.targetCount, deficit);
+            LogMsg("[AUTO-PEEP] ID %d count=%d < target=%d (scan=%d owned=%d) -> Spawning %d replacement(s)\n",
+                id, currentCount, rule.targetCount, scanCount, ownedCount, deficit);
+            g_peepSpawnBaselineValid[id] = true;
+            g_peepSpawnBaselineCount[id] = currentCount;
 
             for (int i = 0; i < deficit; i++) {
                 int sx = (rule.localX + (i % 6)) & 0x0F;
@@ -1219,16 +1569,50 @@ void EvaluateAutoMaintainRules(void* pPlayer)
         const auto& rule = g_crateMaintainRules[id];
         if (!rule.enabled || rule.targetCount <= 0) continue;
 
-        int currentCount = g_liveCrateCounts[id];
-        if (currentCount < rule.targetCount) {
+        // Count only THIS player's live crates of this cargo id:
+        //   - live class-2 crates whose owner handle is the player (g_liveCrateMyCounts).
+        // The owned-list walk double counts (one crate appears in more than one step),
+        // and the engine bucket can hold stored cargo. Both are logged only.
+        // The engine bucket at `(id*5 + 0xB31)*2 + 2` is the player's owned
+        // count for this cargo id (it also holds crates inside the Cargo Bay).
+        // Take the larger of that and the live scan.
+        int mineCount = g_liveCrateMyCounts[id];
+        int bucketCount = g_liveCrateBucketCounts[id];
+        int currentCount = bucketCount > mineCount ? bucketCount : mineCount;
+
+        LogMsg("[AUTO-CRATE] CargoID %d target=%d count=%d (mine=%d, list=%d, allOwner=%d, bucket=%d)\n",
+            id, rule.targetCount, currentCount, mineCount,
+            g_liveCrateListCounts[id], g_liveCrateOwnerCounts[id], bucketCount);
+
+        if (currentCount >= rule.targetCount) {
+            g_crateSpawnBaselineValid[id] = false;
+            g_crateSpawnPaused[id] = false;
+            continue;
+        }
+
+        if (g_crateSpawnBaselineValid[id] && currentCount <= g_crateSpawnBaselineCount[id]) {
+            if (!g_crateSpawnPaused[id]) {
+                g_crateSpawnPaused[id] = true;
+                LogMsg("[AUTO-CRATE] CargoID %d count=%d did not rise after the last spawn. Auto-maintain paused for this cargo.\n",
+                    id, currentCount);
+            }
+            continue;
+        }
+        g_crateSpawnPaused[id] = false;
+
+        {
             int deficit = rule.targetCount - currentCount;
             if (deficit > 10) deficit = 10;
-            LogMsg("[AUTO-CRATE] CargoID %d count=%d < target=%d -> Spawning %d replacement(s)\n",
-                id, currentCount, rule.targetCount, deficit);
+            g_crateSpawnBaselineValid[id] = true;
+            g_crateSpawnBaselineCount[id] = currentCount;
 
+            // Spread replacement crates over nearby tiles. Two spawns on the same
+            // tile often fail, because the first crate already sits there.
+            static int s_crateSpawnRotate[18]{};
             for (int i = 0; i < deficit; i++) {
-                int sx = (rule.localX + (i % 6)) & 0x0F;
-                int sy = (rule.localZ + (i / 6)) & 0x1F;
+                int slot = s_crateSpawnRotate[id]++;
+                int sx = (rule.localX + (slot % 6)) & 0x0F;
+                int sy = (rule.localZ + ((slot / 6) % 4)) & 0x1F;
                 EnqueueCommand({
                     CMD_SPAWN_CRATE, 0, (unsigned int)id, 0,
                     sx, sy, rule.deck,
@@ -1255,6 +1639,9 @@ LRESULT CALLBACK SubclassGameWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                 RefreshLiveEntityCounts(pPlayer);
                 EvaluateAutoMaintainRules(pPlayer);
             }
+        }
+        else if (wParam == GAME_FREEZE_TIMER_ID) {
+            ApplyEnergyFreeze();
         }
     }
     return CallWindowProcA(pOriginalGameWndProc, hwnd, uMsg, wParam, lParam);
@@ -1329,6 +1716,7 @@ typedef unsigned int* (__thiscall* tPackCoords)(unsigned int* outPacked, char x,
 typedef unsigned int(__fastcall* tSpawnPeepSP)(int mode, unsigned int* pPackedCoords, unsigned int peepType, unsigned short angle, void* pPlayer, void* pAttr);
 typedef void(__fastcall* tSpawnPeepMP)(int mode, unsigned int* pPackedCoords, int peepType, unsigned int angle, void* pPlayer, int* pAttr);
 typedef unsigned int(__fastcall* tSpawnPortable)(unsigned int* pPackedCoords, unsigned int cargoType, unsigned int angle, void* pPlayer, unsigned int extraData, int flag);
+typedef unsigned int(__fastcall* tStoreCrate)(void* pCrate, void* pPlayer);
 
 unsigned int GetSafePlayerTile(void* pPlayer, int localOffsetX, int localZ, int deck)
 {
@@ -1450,6 +1838,7 @@ void ExecuteSpawnPeep(const ModCommand& cmd, void* pPlayer)
                     for (int slot = MAX_ENTITY_SLOTS - 1; slot >= 1; slot--) {
                         BYTE* cand = (BYTE*)entitySlots[(size_t)slot * 2];
                         if (!IsPlausibleUserPtr(cand)) continue;
+                        if (!IsReadableMemory(cand, 0x200)) continue;
                         BYTE flags = *(BYTE*)(cand + 0x3E);
                         if ((flags & 0x10) != 0) continue;
                         if (GetEntityClassId(cand) != 1) continue;
@@ -1477,19 +1866,18 @@ void ExecuteSpawnCrate(void* pPlayer, unsigned int cargoTypeId, unsigned int ext
 {
     if (cargoTypeId < 1 || cargoTypeId > 17) return;
 
+    (void)batchSlotIndex;
+
+    // Crates drop on the chosen deck tile. Do not hand them to the Cargo Bay here:
+    // a stored crate leaves the player's owned-crate list, so the 15 s census stops
+    // seeing it and auto-maintain spawns a new one every 15 s.
     auto SpawnPortable = (tSpawnPortable)(g_baseAddress + g_offsets.spawnPortable);
-    unsigned int packedCoord = 0;
-    bool routedToCargoBay = FindPlayerCargoBayDropTile(pPlayer, batchSlotIndex, packedCoord);
-    if (!routedToCargoBay) {
-        packedCoord = GetSafePlayerTile(pPlayer, localX, localZ, deck);
-    }
+    unsigned int packedCoord = GetSafePlayerTile(pPlayer, localX, localZ, deck);
 
     int flag = (cargoTypeId == 0xB || cargoTypeId == 0xC) ? 0 : 1;
 
-    LogMsg("[EXEC-CRATE] CargoID=%u | Extra=%u | %s | Packed=0x%08X\n",
-        cargoTypeId, extraData,
-        routedToCargoBay ? "Tile-Next-To-CargoBay" : "Fallback-DeckTile",
-        packedCoord);
+    LogMsg("[EXEC-CRATE] CargoID=%u | Extra=%u | DeckTile | Packed=0x%08X\n",
+        cargoTypeId, extraData, packedCoord);
 
     unsigned int res = SpawnPortable(&packedCoord, cargoTypeId, 0, pPlayer, extraData, flag);
     LogMsg("[EXEC-CRATE] SpawnPortable returned: %u\n", res);
@@ -1683,10 +2071,648 @@ bool MatchesBuildFilter(const BuildVarEntry& entry, int catFilter, const char* s
 }
 
 // ==============================================================================
+// Zero-Cost New Segments
+// The build changer `seg_from_scratch_cost` is a live 32-bit global (DAT_009b5670
+// in 1.01). FUN_004fb3a0 (segment build) compares it with the player's energy and
+// then subtracts it through FUN_004a1970. When the value is 0 the check always
+// passes and 0 energy is taken, so new and repaired segments are free.
+// Missions can load their own value (10000 or 15000), so we keep writing 0.
+// ==============================================================================
+void ApplyZeroSegmentCost()
+{
+    if (g_offsets.segFromScratchCost == 0) return;
+
+    __try {
+        int* pCost = (int*)(g_baseAddress + g_offsets.segFromScratchCost);
+
+        if (g_zeroSegmentCost) {
+            if (g_savedSegmentCost < 0 && *pCost != 0) {
+                g_savedSegmentCost = *pCost;
+                LogMsg("[SEG-COST] Saving original seg_from_scratch_cost = %d\n", g_savedSegmentCost);
+            }
+            if (*pCost != 0) {
+                LogMsg("[SEG-COST] seg_from_scratch_cost %d -> 0 (free segments)\n", *pCost);
+                *pCost = 0;
+            }
+        }
+        else if (g_savedSegmentCost > 0) {
+            LogMsg("[SEG-COST] Restoring seg_from_scratch_cost = %d\n", g_savedSegmentCost);
+            *pCost = g_savedSegmentCost;
+            g_savedSegmentCost = -1;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[SEG-COST] Could not write seg_from_scratch_cost (exception).\n");
+    }
+}
+
+// ==============================================================================
+// Freeze Crate Rot
+// CARGO_ROT_RATE is a live build changer float. It is the amount of rot that
+// every crate gets each CARGO_ROT_TIMER seconds. While the box is ticked we
+// keep that float at 0, so crates never rot. A mission load brings its own
+// build changer values, so we write 0 again on every game timer tick.
+// ==============================================================================
+void* FindLiveBuildFloat(const char* name)
+{
+    void* result = nullptr;
+    __try {
+        DWORD node = *(DWORD*)(g_baseAddress + g_offsets.buildFloatsList);
+        int guard = 0;
+        while (node != 0 && node > 0x10000 && guard++ < 2048) {
+            const char* varName = *(const char**)(node + 0x0C);
+            if (varName != nullptr && (uintptr_t)varName > 0x10000 && strcmp(varName, name) == 0) {
+                result = (void*)(node + 0x14);
+                break;
+            }
+            node = *(DWORD*)(node + 0x08);
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    return result;
+}
+
+void ApplyCrateRotFreeze()
+{
+    if (!g_disableCrateRot && g_savedCrateRotRate < 0.0f) return;
+
+    float* pRate = (float*)FindLiveBuildFloat("CARGO_ROT_RATE");
+    if (pRate == nullptr) return;
+
+    __try {
+        if (g_disableCrateRot) {
+            if (g_savedCrateRotRate < 0.0f && *pRate > 0.0f) {
+                g_savedCrateRotRate = *pRate;
+                LogMsg("[ROT] Saving original CARGO_ROT_RATE = %.4f\n", g_savedCrateRotRate);
+            }
+            if (*pRate != 0.0f) {
+                LogMsg("[ROT] CARGO_ROT_RATE %.4f -> 0 (crate rot off)\n", *pRate);
+                *pRate = 0.0f;
+            }
+        }
+        else if (g_savedCrateRotRate >= 0.0f) {
+            if (*pRate == 0.0f) *pRate = g_savedCrateRotRate;
+            LogMsg("[ROT] Restoring CARGO_ROT_RATE = %.4f\n", g_savedCrateRotRate);
+            g_savedCrateRotRate = -1.0f;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[ROT] Could not write CARGO_ROT_RATE (exception).\n");
+    }
+}
+
+// ==============================================================================
+// Freeze Current Energy
+// The player's spendable energy is the 32-bit value at player + 0x36 (wallet
+// struct at player + 0x2A, field + 0xC; see FUN_004a18d0 and FUN_004a1970 in
+// the 1.01 dump). player + 0x4E is the energy debt. While the box is ticked we
+// copy both values back on a fast timer, so income and expenses change nothing.
+// ==============================================================================
+void SetEnergyFreeze(bool freeze)
+{
+    g_freezeEnergy = freeze;
+    g_freezeEnergyCaptured = false;
+    g_frozenPlayer = nullptr;
+    LogMsg("[FREEZE] Freeze current energy = %d\n", freeze ? 1 : 0);
+}
+
+void ApplyEnergyFreeze()
+{
+    if (!g_freezeEnergy) return;
+
+    void* pPlayer = *(void**)(g_baseAddress + g_offsets.playerPtr);
+    if (pPlayer == nullptr) return;
+
+    __try {
+        if (!g_freezeEnergyCaptured || pPlayer != g_frozenPlayer) {
+            g_frozenEnergy = *(int*)((BYTE*)pPlayer + 0x36);
+            g_frozenDebt = *(int*)((BYTE*)pPlayer + 0x4E);
+            g_frozenPlayer = pPlayer;
+            g_freezeEnergyCaptured = true;
+            LogMsg("[FREEZE] Holding energy at %d (debt %d, pPlayer=0x%p)\n",
+                g_frozenEnergy, g_frozenDebt, pPlayer);
+        }
+        *(int*)((BYTE*)pPlayer + 0x36) = g_frozenEnergy;
+        *(int*)((BYTE*)pPlayer + 0x4E) = g_frozenDebt;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[FREEZE] Could not write the energy field (exception).\n");
+    }
+}
+
+// ==============================================================================
+// Faster Plant Growth (Biodeck Trees)
+// The engine grows a tree in FUN_0044cd10. About every 4 ticks it adds a small
+// step to the growth value at tree + 0x7E and clamps it to the maximum at
+// tree + 0x7A. The scale at tree + 0x82 follows that value.
+// TREE_FIRST_GROW_RATE (DAT_007de5a0) is only registered by Tree.cpp and is not
+// read in this path, so writing it does nothing. Instead we hook the tree update
+// and make the growth step 10 times bigger.
+// ==============================================================================
+// The growth step is multiplied by g_plantGrowthMultiplier (1..10, Misc tab).
+
+void* FindBuildFloatByName(const char* name)
+{
+    EnsureBuildVarsLoaded(false);
+    for (size_t i = 0; i < g_buildVars.size(); i++) {
+        if (g_buildVars[i].isFloat && g_buildVars[i].name == name) {
+            return g_buildVars[i].pValueAddr;
+        }
+    }
+    return nullptr;
+}
+
+// Every plant the game updates is kept here. The harvest button uses this list
+// as a second source, so a plant is found even when the entity table walk
+// misses it. The game calls the tree update for each planted tree.
+static const int SEEN_PLANT_CAP = 2048;
+static void* g_seenPlants[SEEN_PLANT_CAP]{};
+static int g_seenPlantCount = 0;
+static int g_seenPlantNext = 0;
+
+static void RememberPlant(void* pTree)
+{
+    if (pTree == nullptr) return;
+    g_seenPlants[g_seenPlantNext] = pTree;
+    g_seenPlantNext = (g_seenPlantNext + 1) % SEEN_PLANT_CAP;
+    if (g_seenPlantCount < SEEN_PLANT_CAP) g_seenPlantCount++;
+}
+
+void __fastcall HookedTreeUpdate(int* pTree)
+{
+    if (g_pOriginalTreeUpdate == nullptr) return;
+
+    RememberPlant(pTree);
+
+    float before = 0.0f;
+    bool boost = g_fastPlantGrowth && pTree != nullptr;
+    if (boost) {
+        __try {
+            before = *(float*)((BYTE*)pTree + 0x7E);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            boost = false;
+        }
+    }
+
+    g_pOriginalTreeUpdate(pTree);
+
+    if (!boost) return;
+
+    __try {
+        float after = *(float*)((BYTE*)pTree + 0x7E);
+        float maxGrowth = *(float*)((BYTE*)pTree + 0x7A);
+        float step = after - before;
+        if (step > 0.0f) {
+            float mult = (float)ClampInt(g_plantGrowthMultiplier, 1, 10);
+            float grown = before + step * mult;
+            if (maxGrowth > 0.0f && grown > maxGrowth) grown = maxGrowth;
+            *(float*)((BYTE*)pTree + 0x7E) = grown;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+bool InstallTreeGrowthHook()
+{
+    if (g_pOriginalTreeUpdate != nullptr) return true;
+
+    if (g_offsets.treeUpdate == 0) {
+        LogMsg("[PLANTS] No tree update address for this game version.\n");
+        return false;
+    }
+
+    if (MH_Initialize() != MH_OK && MH_Initialize() != MH_ERROR_ALREADY_INITIALIZED) {
+        LogMsg("[WARN] MinHook init failed for the plant hook.\n");
+        return false;
+    }
+
+    void* pTarget = (void*)(g_baseAddress + g_offsets.treeUpdate);
+    if (MH_CreateHook(pTarget, &HookedTreeUpdate, (LPVOID*)&g_pOriginalTreeUpdate) == MH_OK &&
+        MH_EnableHook(pTarget) == MH_OK) {
+        LogMsg("[PLANTS] Hooked tree growth update at 0x%p\n", pTarget);
+        return true;
+    }
+
+    LogMsg("[WARN] Failed to hook the tree growth update at 0x%p.\n", pTarget);
+    g_pOriginalTreeUpdate = nullptr;
+    return false;
+}
+
+void SetFastPlantGrowth(bool enable)
+{
+    if (enable && !InstallTreeGrowthHook()) {
+        g_fastPlantGrowth = false;
+        LogMsg("[PLANTS] Fast plant growth is not available for this game version.\n");
+        return;
+    }
+
+    g_fastPlantGrowth = enable;
+    LogMsg("[PLANTS] Fast plant growth = %s (x%d)\n", enable ? "ON" : "OFF",
+        ClampInt(g_plantGrowthMultiplier, 1, 10));
+}
+
+// ==============================================================================
+// Count live class-2 (crate) entities. Used to see if a harvest call really
+// creates crates.
+// ==============================================================================
+static int CountLiveCrateEntities(DWORD tableVA)
+{
+    if (tableVA == 0) return 0;
+    DWORD* entitySlots = (DWORD*)tableVA;
+    int count = 0;
+    __try {
+        for (int slot = 1; slot < MAX_ENTITY_SLOTS; slot++) {
+            BYTE* pEnt = (BYTE*)entitySlots[(size_t)slot * 2];
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x200)) continue;
+            if ((*(BYTE*)(pEnt + 0x3E) & 0x18) != 0) continue; // destroyed / departing
+            if (GetEntityClassId(pEnt) == 2) count++;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return count;
+}
+
+// ==============================================================================
+// Harvest All Biodeck Plants, spread over many frames
+// This is the same two calls the game makes when a plant is harvested. The
+// player right-click path and the growth-overflow path in FUN_0044cd10 both call
+// FUN_0041c900(plant) to spawn the drop crates for the plant species, then call
+// vtable +0x80(0) to reset the plant (startopia_part_02.txt ~line 15097).
+//
+// A whole-deck harvest in one frame made far too many crates at once and the
+// game crashed. So the button now only builds a list of plants. The list is
+// worked off one plant per 0.1 s by the game timer. Each plant is wrapped in
+// its own exception handler, so one bad plant cannot stop the rest.
+// ==============================================================================
+static std::vector<void*> g_harvestPlantQueue;
+static bool g_harvestRunActive = false;
+static int  g_harvestCratesBefore = 0;
+static int  g_harvestDone = 0;
+static int  g_harvestFailed = 0;
+static int  g_harvestNotHarvestable = 0;
+static int  g_harvestLogged = 0;
+
+// 1 plant = up to 2 drop crates. 1 plant per 0.1 s is about 20 crates per
+// second, which the engine can handle.
+static const int HARVEST_PLANTS_PER_TICK = 1;
+
+void HarvestAllBiodeckTrees(void* pPlayer)
+{
+    if (!IsPlausibleUserPtr(pPlayer)) return;
+
+    if (g_offsets.plantHarvest == 0) {
+        LogMsg("[HARVEST] No harvest address for this game version.\n");
+        return;
+    }
+
+    DWORD tableVA = ResolveLiveEntityTableVA();
+    if (tableVA == 0) {
+        LogMsg("[HARVEST] Entity table not found, nothing harvested.\n");
+        return;
+    }
+
+    g_harvestPlantQueue.clear();
+    g_harvestRunActive = false;
+    g_harvestDone = 0;
+    g_harvestFailed = 0;
+    g_harvestNotHarvestable = 0;
+    g_harvestLogged = 0;
+    g_harvestCratesBefore = CountLiveCrateEntities(tableVA);
+
+    // Make sure the tree update hook runs, so every plant the game updates is
+    // remembered in g_seenPlants (second find path, used below).
+    InstallTreeGrowthHook();
+
+    DWORD* entitySlots = (DWORD*)tableVA;
+    int queued = 0;
+    int skipped = 0;
+    int subTypeCounts[64]{};
+
+    __try {
+        for (int slot = 1; slot < MAX_ENTITY_SLOTS; slot++) {
+            BYTE* pEnt = (BYTE*)entitySlots[(size_t)slot * 2];
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x200)) continue; // stale table slot
+
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x10) != 0) continue; // Destroyed / free slot
+            if ((stateFlags & 0x08) != 0) continue; // Departing
+
+            if (GetEntityClassId(pEnt) != 4) continue;       // 4 = biodeck plant / tree
+            if (*(signed char*)(pEnt + 0x3F) != 2) continue; // Biodeck (deck 2) only
+
+            float maxGrowth = *(float*)(pEnt + 0x7A);
+            if (!(maxGrowth > 0.0f) || maxGrowth > 100000.0f) { skipped++; continue; }
+
+            // Do NOT filter by plant type. FUN_0041c900 reads the drop table
+            // itself with the same getter, so the game decides which rows exist.
+            // A type we do not know can still be valid for this build.
+            // A type we cannot read is still a plant. The engine picks the drop
+            // row itself, so never drop a plant because of its type number.
+            int sub = GetEntitySubTypeId(pEnt, 4);
+            if (sub >= 0 && sub < 64) subTypeCounts[sub]++;
+            else g_harvestNotHarvestable++;
+
+            g_harvestPlantQueue.push_back(pEnt);
+            queued++;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[HARVEST] Scan stopped early (exception). %d plant(s) queued.\n", queued);
+    }
+
+    int queuedFromTable = queued;
+
+    // Second find path: plants that the game itself updates. This does not use
+    // the entity handle table, so a plant is found even when the walk misses it.
+    __try {
+        for (int i = 0; i < g_seenPlantCount; i++) {
+            BYTE* pEnt = (BYTE*)g_seenPlants[i];
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x200)) continue;
+
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x18) != 0) continue; // destroyed or departing
+            // No class check here: the game passed this pointer to the tree update,
+            // so it is a plant even if the class getter cannot be read.
+            if (*(signed char*)(pEnt + 0x3F) != 2) continue;
+
+            float maxGrowth = *(float*)(pEnt + 0x7A);
+            if (!(maxGrowth > 0.0f) || maxGrowth > 100000.0f) continue;
+
+            int sub = GetEntitySubTypeId(pEnt, 4);
+            if (sub < 0) continue;
+
+            bool dup = false;
+            for (size_t q = 0; q < g_harvestPlantQueue.size(); q++) {
+                if (g_harvestPlantQueue[q] == (void*)pEnt) { dup = true; break; }
+            }
+            if (dup) continue;
+
+            if (sub >= 0 && sub < 64) subTypeCounts[sub]++;
+            else g_harvestNotHarvestable++;
+            g_harvestPlantQueue.push_back((void*)pEnt);
+            queued++;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+    LogMsg("[HARVEST] Found %d plant(s) in the entity table and %d more in the plant update list (%d remembered).\n",
+        queuedFromTable, queued - queuedFromTable, g_seenPlantCount);
+
+    // Show which plant types the scan found. The next log then tells us
+    // exactly which types this map uses.
+    for (int t = 0; t < 64; t++) {
+        if (subTypeCounts[t] > 0) {
+            LogMsg("[HARVEST] type %d: %d plant(s)\n", t, subTypeCounts[t]);
+        }
+    }
+
+    if (queued == 0) {
+        LogMsg("[HARVEST] No harvestable biodeck plants. Not harvestable %d, skipped %d.\n",
+            g_harvestNotHarvestable, skipped);
+        return;
+    }
+
+    g_harvestRunActive = true;
+    LogMsg("[HARVEST] Queued %d plant(s). Not harvestable %d, skipped %d. Live crates %d. One plant every 0.1 s.\n",
+        queued, g_harvestNotHarvestable, skipped, g_harvestCratesBefore);
+}
+
+// Called from the 0.1 s game timer. Harvests one plant per slot of the queue.
+void ProcessHarvestQueue()
+{
+    if (!g_harvestRunActive) return;
+
+    DWORD tableVA = ResolveLiveEntityTableVA();
+    void* pPlayer = *(void**)(g_baseAddress + g_offsets.playerPtr);
+    if (tableVA == 0 || pPlayer == nullptr) {
+        g_harvestPlantQueue.clear();
+        g_harvestRunActive = false;
+        LogMsg("[HARVEST] Stopped: no active map. Harvested %d plant(s).\n", g_harvestDone);
+        return;
+    }
+
+    typedef void(__fastcall* tHarvestPlant)(void* plant);
+    tHarvestPlant harvestPlant = (tHarvestPlant)(g_baseAddress + g_offsets.plantHarvest);
+
+    int batch = 0;
+    while (!g_harvestPlantQueue.empty() && batch < HARVEST_PLANTS_PER_TICK) {
+        BYTE* pEnt = (BYTE*)g_harvestPlantQueue.back();
+        g_harvestPlantQueue.pop_back();
+        batch++;
+
+        __try {
+            // The plant may be gone since the scan. Check it again before use.
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x200)) continue;
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x18) != 0) continue; // destroyed or departing
+            if (*(signed char*)(pEnt + 0x3F) != 2) continue;
+
+            int sub = GetEntitySubTypeId(pEnt, 4);
+
+            float maxGrowth = *(float*)(pEnt + 0x7A);
+            if (!(maxGrowth > 0.0f) || maxGrowth > 100000.0f) continue;
+
+            if (g_harvestLogged < 12) {
+                g_harvestLogged++;
+                // Yield table: 16 bytes per plant type at 0x007C28F0 (1.01 only):
+                // { idA, idB, countA, countB }. FUN_0041c900 spawns countA crates
+                // of idA and countB crates of idB (startopia_part_01.txt ~line 35235).
+                // The display read is capped to 64 rows. The engine picks the row.
+                const int species76 = *(int*)(pEnt + 0x76);
+                if (sub >= 0 && sub < 64) {
+                    const int* y = (const int*)(g_baseAddress + 0x003C28F0 + (size_t)sub * 16);
+                    LogMsg("[HARVEST] plant sub=%d species76=%d growth=%.2f max=%.2f deck=%d -> drop id %d x%d, id %d x%d\n",
+                        sub, species76, *(float*)(pEnt + 0x7E), maxGrowth, (int)*(signed char*)(pEnt + 0x3F),
+                        y[0], y[2], y[1], y[3]);
+                }
+                else {
+                    LogMsg("[HARVEST] plant sub=%d species76=%d growth=%.2f max=%.2f deck=%d\n",
+                        sub, species76, *(float*)(pEnt + 0x7E), maxGrowth, (int)*(signed char*)(pEnt + 0x3F));
+                }
+            }
+
+            // For the first few plants, check whether a crate really appears.
+            int cratesBefore = (g_harvestLogged <= 12) ? CountLiveCrateEntities(tableVA) : -1;
+
+            harvestPlant(pEnt);
+
+            // Engine order: drop the resources first, then reset the plant.
+            void** vtable = *(void***)pEnt;
+            ((void(__thiscall*)(void*, int))vtable[0x80 / 4])(pEnt, 0);
+
+            if (cratesBefore >= 0) {
+                int cratesNow = CountLiveCrateEntities(tableVA);
+                if (cratesNow <= cratesBefore) {
+                    LogMsg("[HARVEST] no crate from sub=%d (live crates %d)\n", sub, cratesNow);
+                }
+            }
+
+            g_harvestDone++;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_harvestFailed++;
+        }
+    }
+
+    if (g_harvestPlantQueue.empty()) {
+        g_harvestRunActive = false;
+        int cratesAfter = CountLiveCrateEntities(tableVA);
+        LogMsg("[HARVEST] Done. Harvested %d plant(s), failed %d, not harvestable %d. Live crates %d -> %d.\n",
+            g_harvestDone, g_harvestFailed, g_harvestNotHarvestable,
+            g_harvestCratesBefore, cratesAfter);
+    }
+}
+
+// ==============================================================================
+// Peep Mood Writer (game main thread only)
+// ==============================================================================
+// The nine mood floats live at `peep + 0x186` (FUN_004bcfa0 / FUN_004bde10).
+// The engine clamps every attribute to 0..10000.
+static void WritePeepMoods(BYTE* pEnt, const int values[PEEP_MOOD_COUNT])
+{
+    float* moods = (float*)(pEnt + PEEP_MOOD_OFFSET);
+    for (int i = 0; i < PEEP_MOOD_COUNT; i++) {
+        int v = values[i];
+        if (v < 0) v = 0;
+        if (v > PEEP_MOOD_MAX) v = PEEP_MOOD_MAX;
+        moods[i] = (float)v;
+    }
+}
+
+static bool MoodValuesMatch(BYTE* pEnt, const int clamped[PEEP_MOOD_COUNT])
+{
+    const float* cur = (const float*)(pEnt + PEEP_MOOD_OFFSET);
+    for (int i = 0; i < PEEP_MOOD_COUNT; i++) {
+        float d = cur[i] - (float)clamped[i];
+        if (d > 1.0f || d < -1.0f) return false;
+    }
+    return true;
+}
+
+// targetKind: 0 = all residents, 1 = all visitors, 2 = the single Peep at targetPeep.
+// onlyIfChanged: skip Peeps whose nine values are already right. This cuts the
+// number of writes a lot, so the game's own mood code is touched less often.
+static int ExecuteSetMoods(int targetKind, DWORD targetPeep, const int values[PEEP_MOOD_COUNT], bool onlyIfChanged)
+{
+    DWORD tableVA = ResolveLiveEntityTableVA();
+    if (tableVA == 0) return 0;
+
+    DWORD* entitySlots = (DWORD*)tableVA;
+    int applied = 0;
+
+    __try {
+        for (int slot = 1; slot < MAX_ENTITY_SLOTS; slot++) {
+            BYTE* pEnt = (BYTE*)entitySlots[(size_t)slot * 2];
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x200)) continue;
+
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x10) != 0) continue; // destroyed
+            if ((stateFlags & 0x08) != 0) continue; // departing
+            if (GetEntityClassId(pEnt) != 1) continue; // Peeps and droids
+
+            signed char deck = *(signed char*)(pEnt + 0x3F);
+            if (deck < 0 || deck > 2) continue;
+
+            if (targetKind == 2) {
+                if ((DWORD)pEnt != targetPeep) continue;
+            }
+            else {
+                bool hired = IsPeepHired(pEnt);
+                if (targetKind == 0 && !hired) continue;
+                if (targetKind == 1 && hired) continue;
+            }
+
+            int clamped[PEEP_MOOD_COUNT];
+            for (int i = 0; i < PEEP_MOOD_COUNT; i++) {
+                int v = values[i];
+                if (v < 0) v = 0;
+                if (v > PEEP_MOOD_MAX) v = PEEP_MOOD_MAX;
+                clamped[i] = v;
+            }
+
+            if (onlyIfChanged && MoodValuesMatch(pEnt, clamped)) {
+                if (targetKind == 2) break;
+                continue;
+            }
+
+            WritePeepMoods(pEnt, clamped);
+            applied++;
+            if (targetKind == 2) break;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[MOODS] Exception while writing moods after %d Peep(s).\n", applied);
+    }
+
+    return applied;
+}
+
+static int ExecuteReadMoods(int targetKind, DWORD targetPeep, int outValues[PEEP_MOOD_COUNT])
+{
+    DWORD tableVA = ResolveLiveEntityTableVA();
+    if (tableVA == 0) return 0;
+
+    DWORD* entitySlots = (DWORD*)tableVA;
+    int found = 0;
+
+    __try {
+        for (int slot = 1; slot < MAX_ENTITY_SLOTS; slot++) {
+            BYTE* pEnt = (BYTE*)entitySlots[(size_t)slot * 2];
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x200)) continue;
+
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x10) != 0) continue;
+            if ((stateFlags & 0x08) != 0) continue;
+            if (GetEntityClassId(pEnt) != 1) continue;
+
+            signed char deck = *(signed char*)(pEnt + 0x3F);
+            if (deck < 0 || deck > 2) continue;
+
+            if (targetKind == 2) {
+                if ((DWORD)pEnt != targetPeep) continue;
+            }
+            else {
+                bool hired = IsPeepHired(pEnt);
+                if (targetKind == 0 && !hired) continue;
+                if (targetKind == 1 && hired) continue;
+            }
+
+            const float* moods = (const float*)(pEnt + PEEP_MOOD_OFFSET);
+            for (int i = 0; i < PEEP_MOOD_COUNT; i++) {
+                int v = (int)(moods[i] + 0.5f);
+                if (v < 0) v = 0;
+                if (v > PEEP_MOOD_MAX) v = PEEP_MOOD_MAX;
+                outValues[i] = v;
+            }
+            found = 1;
+            break;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[MOODS] Exception while reading moods.\n");
+    }
+
+    return found;
+}
+
+// ==============================================================================
 // Command Queue Execution on Game Main Thread
 // ==============================================================================
 void ProcessCommandQueueOnMainThread()
 {
+    ApplyZeroSegmentCost();
+    ApplyCrateRotFreeze();
+    ApplyEnergyFreeze();
+
     void* pPlayer = *(void**)(g_baseAddress + g_offsets.playerPtr);
     if (pPlayer == nullptr) {
         std::lock_guard<std::mutex> lock(g_cmdMutex);
@@ -1699,6 +2725,32 @@ void ProcessCommandQueueOnMainThread()
 
     if (g_forceCensusRefresh || g_lastCensusTickMs == 0) {
         RefreshLiveEntityCounts(pPlayer);
+    }
+
+    // Harvest runs a few plants per timer tick, not the whole deck at once.
+    ProcessHarvestQueue();
+
+    // "Keep applied": rewrite the chosen moods at a slow pace, because the
+    // game's own mood simulation changes them all the time. The pass itself is
+    // timed: if it blocks the game thread for too long, the keep stops itself.
+    if (g_moodLockEnabled && GetTickCount() - g_moodLockTickMs >= g_moodLockIntervalMs) {
+        DWORD lockStart = GetTickCount();
+        g_moodLockTickMs = lockStart;
+        int changed = ExecuteSetMoods(g_moodLockTarget, g_moodLockPeep, g_moodLockValues, true);
+        DWORD lockMs = GetTickCount() - lockStart;
+
+        static unsigned int s_moodLockPass = 0;
+        s_moodLockPass++;
+        if (s_moodLockPass <= 2 || (s_moodLockPass % 20) == 0 || lockMs > 100) {
+            LogMsg("[MOODS] Keep pass %u: %d Peep(s) updated in %u ms (rate %u ms)\n",
+                s_moodLockPass, changed, lockMs, g_moodLockIntervalMs);
+        }
+
+        if (lockMs > 250) {
+            g_moodLockEnabled = false;
+            LogMsg("[MOODS] Keep stopped: one pass took %u ms. That is too slow, so the keep turned itself off. Tick it again to restart.\n",
+                lockMs);
+        }
     }
 
     ModCommand cmd{};
@@ -1730,6 +2782,30 @@ void ProcessCommandQueueOnMainThread()
             ExecuteSpawnCrate(pPlayer, cmd.id, cmd.extraData, cmd.localX, cmd.localZ, cmd.deck, cmd.batchSlotIndex);
             if (queueEmptied) RefreshLiveEntityCounts(pPlayer);
             break;
+        case CMD_HARVEST_ALL_TREES:
+            HarvestAllBiodeckTrees(pPlayer);
+            break;
+        case CMD_SET_MOODS: {
+            int applied = ExecuteSetMoods((int)cmd.id, (DWORD)cmd.extraData, cmd.moodValues, false);
+            LogMsg("[MOODS] Applied to %d Peep(s) (target=%d mind=%d body=%d soul=%d love=%d nour=%d sleep=%d fun=%d toilet=%d drunk=%d)\n",
+                applied, (int)cmd.id,
+                cmd.moodValues[0], cmd.moodValues[1], cmd.moodValues[2], cmd.moodValues[3], cmd.moodValues[4],
+                cmd.moodValues[5], cmd.moodValues[6], cmd.moodValues[7], cmd.moodValues[8]);
+            break;
+        }
+        case CMD_READ_MOODS: {
+            int vals[PEEP_MOOD_COUNT]{};
+            if (ExecuteReadMoods((int)cmd.id, (DWORD)cmd.extraData, vals)) {
+                for (int i = 0; i < PEEP_MOOD_COUNT; i++) g_moodReadValues[i] = vals[i];
+                g_moodReadReady = true;
+                LogMsg("[MOODS] Read mind=%d body=%d soul=%d love=%d nour=%d sleep=%d fun=%d toilet=%d drunk=%d\n",
+                    vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[8]);
+            }
+            else {
+                LogMsg("[MOODS] No Peep found to read. Load a map and click Refresh Peep list.\n");
+            }
+            break;
+        }
         case CMD_REFRESH_CENSUS:
             RefreshLiveEntityCounts(pPlayer);
             {
@@ -1785,9 +2861,7 @@ enum MenuControlIDs {
     IDC_BTN_NRG_APPLY_CUSTOM,
     IDC_LBL_NRG_1,
     IDC_LBL_NRG_2,
-    IDC_CHK_NRG_FREE_SEGMENTS,
-    IDC_BTN_NRG_UNLOCK_ALL_TECH,
-    IDC_LBL_NRG_TECH_NOTE,
+    IDC_CHK_NRG_FREEZE,
 
     IDC_LBL_PEEP_TYPE = 2001,
     IDC_COMBO_PEEP_TYPE,
@@ -1853,8 +2927,38 @@ enum MenuControlIDs {
     IDC_LBL_BUILD_INFO,
     IDC_LBL_BUILD_WARNING,
 
-    IDC_LBL_HELP_TEXT = 5001
+    IDC_BTN_MISC_UNLOCK_ALL_TECH = 5001,
+    IDC_LBL_MISC_TECH_NOTE,
+    IDC_CHK_MISC_FREE_SEGMENTS,
+    IDC_LBL_MISC_SEG_NOTE,
+    IDC_CHK_MISC_FAST_PLANTS,
+    IDC_LBL_MISC_PLANT_NOTE,
+    IDC_BTN_MISC_HARVEST_ALL,
+    IDC_LBL_MISC_HARVEST_NOTE,
+    IDC_CHK_MISC_CRATE_ROT,
+    IDC_LBL_MISC_ROT_NOTE,
+
+    IDC_LBL_MOOD_INTRO = 7001,
+    IDC_EDIT_MOOD_BASE = 7002,     // + 0..8 -> 7002..7010
+    IDC_LBL_MOOD_BASE = 7020,      // + 0..8 -> 7020..7028
+    IDC_BTN_MOOD_ALL_FULL = 7030,
+    IDC_BTN_MOOD_ALL_EMPTY,
+    IDC_BTN_MOOD_SOBER,
+    IDC_LBL_MOOD_TARGET,
+    IDC_COMBO_MOOD_TARGET,
+    IDC_BTN_MOOD_REFRESH_PEEPS,
+    IDC_COMBO_MOOD_PEEP,
+    IDC_BTN_MOOD_APPLY,
+    IDC_BTN_MOOD_READ,
+    IDC_CHK_MOOD_KEEP,
+    IDC_COMBO_MOOD_RATE,
+    IDC_LBL_MOOD_NOTE,
+
+    IDC_LBL_HELP_TEXT = 6001
 };
+
+// Classic menu timer: picks up the values that the game thread read for the Moods tab.
+static const UINT_PTR CLASSIC_MOOD_TIMER_ID = 1;
 
 void SetChildFont(HWND hParent)
 {
@@ -1888,20 +2992,20 @@ void UpdateClassicCountLabels()
         sprintf_s(buf,
             "Hardplan Crates: %d (Sub-Type: %d) | Total Crates: %d [%s]",
             g_liveCrateCounts[cEntry.id], g_liveHardplanSubCounts[subId], g_totalLiveCrates,
-            g_hasActiveCargoBay ? "Cargo Bay Routing" : "Deck Fallback");
+            "Deck Spawn");
     }
     else if (cEntry.id == 5 && subId >= 1 && subId < 165) {
         sprintf_s(buf,
             "Tech Crates: %d (Sub-Type: %d) | Total Crates: %d [%s]",
             g_liveCrateCounts[cEntry.id], g_liveTechSubCounts[subId], g_totalLiveCrates,
-            g_hasActiveCargoBay ? "Cargo Bay Routing" : "Deck Fallback");
+            "Deck Spawn");
     }
     else {
         sprintf_s(buf,
             "Selected Crate: %d | Station Total: %d [%s]\n"
             "(Auto-refreshes every 15s)",
             g_liveCrateCounts[cEntry.id], g_totalLiveCrates,
-            g_hasActiveCargoBay ? "Direct-to-CargoBay Active" : "Deck Tile Fallback");
+            "Deck Spawn");
     }
     SetWindowTextA(GetDlgItem(g_menuHwnd, IDC_LBL_CRATE_COUNTS), buf);
 }
@@ -1972,6 +3076,8 @@ void RebuildClassicBuildVarList(HWND hwnd, bool forceRescan = false)
     SyncClassicBuildVarValueUI(hwnd);
 }
 
+void UpdateClassicMoodPeepList(HWND hwnd);
+
 void SwitchMenuTab(int tabIndex)
 {
     auto ShowRange = [&](int firstId, int lastId, bool show) {
@@ -1986,16 +3092,22 @@ void SwitchMenuTab(int tabIndex)
         }
         };
 
+    // 0 Energy | 1 Peeps | 2 Crates | 3 Moods | 4 Build Changers | 5 Misc | 6 Help/About
     ShowRange(1001, 1020, tabIndex == 0);
     ShowRange(2001, 2040, tabIndex == 1);
     ShowRange(3001, 3040, tabIndex == 2);
-    ShowRange(4001, 4020, tabIndex == 3);
-    ShowRange(5001, 5020, tabIndex == 4);
+    ShowRange(7001, 7050, tabIndex == 3);
+    ShowRange(4001, 4020, tabIndex == 4);
+    ShowRange(5001, 5020, tabIndex == 5);
+    ShowRange(6001, 6020, tabIndex == 6);
 
     if ((tabIndex == 1 || tabIndex == 2) && g_menuHwnd != nullptr) {
         UpdateClassicCountLabels();
     }
     if (tabIndex == 3 && g_menuHwnd != nullptr) {
+        UpdateClassicMoodPeepList(g_menuHwnd);
+    }
+    if (tabIndex == 4 && g_menuHwnd != nullptr) {
         RebuildClassicBuildVarList(g_menuHwnd, true);
     }
 }
@@ -2185,6 +3297,89 @@ void ApplyClassicCrateMaintainStep(HWND hwnd, int delta, bool forceEnableState, 
     g_forceCensusRefresh = true;
 }
 
+// ==============================================================================
+// Classic Moods tab helpers
+// ==============================================================================
+void ReadClassicMoodEdits(HWND hwnd, int outValues[PEEP_MOOD_COUNT])
+{
+    for (int i = 0; i < PEEP_MOOD_COUNT; i++) {
+        char buf[16]{};
+        GetWindowTextA(GetDlgItem(hwnd, IDC_EDIT_MOOD_BASE + i), buf, sizeof(buf));
+        outValues[i] = ClampInt(atoi(buf), 0, PEEP_MOOD_MAX);
+    }
+}
+
+void SetClassicMoodEdits(HWND hwnd, const int values[PEEP_MOOD_COUNT])
+{
+    for (int i = 0; i < PEEP_MOOD_COUNT; i++) {
+        char buf[16]{};
+        sprintf_s(buf, "%d", ClampInt(values[i], 0, PEEP_MOOD_MAX));
+        SetWindowTextA(GetDlgItem(hwnd, IDC_EDIT_MOOD_BASE + i), buf);
+    }
+}
+
+DWORD GetClassicMoodSelectedPeep(HWND hwnd)
+{
+    HWND hCombo = GetDlgItem(hwnd, IDC_COMBO_MOOD_PEEP);
+    int sel = (int)SendMessageA(hCombo, CB_GETCURSEL, 0, 0);
+    if (sel < 0) return 0;
+    return (DWORD)SendMessageA(hCombo, CB_GETITEMDATA, sel, 0);
+}
+
+int GetClassicMoodTarget(HWND hwnd)
+{
+    int sel = (int)SendMessageA(GetDlgItem(hwnd, IDC_COMBO_MOOD_TARGET), CB_GETCURSEL, 0, 0);
+    if (sel < 0 || sel > 2) sel = 0;
+    return sel;
+}
+
+void UpdateClassicMoodPeepList(HWND hwnd)
+{
+    HWND hCombo = GetDlgItem(hwnd, IDC_COMBO_MOOD_PEEP);
+    if (!hCombo) return;
+
+    int keepSel = (int)SendMessageA(hCombo, CB_GETCURSEL, 0, 0);
+    SendMessageA(hCombo, CB_RESETCONTENT, 0, 0);
+
+    for (int i = 0; i < g_moodPeepListCount; i++) {
+        char item[96]{};
+        sprintf_s(item, "%s (%s)",
+            PeepSpeciesLabel(g_moodPeepList[i].species),
+            g_moodPeepList[i].resident ? "Resident" : "Visitor");
+        int idx = (int)SendMessageA(hCombo, CB_ADDSTRING, 0, (LPARAM)item);
+        SendMessageA(hCombo, CB_SETITEMDATA, idx, (LPARAM)g_moodPeepList[i].ptr);
+    }
+
+    if (g_moodPeepListCount > 0) {
+        if (keepSel < 0 || keepSel >= g_moodPeepListCount) keepSel = 0;
+        SendMessageA(hCombo, CB_SETCURSEL, keepSel, 0);
+    }
+
+    EnableWindow(hCombo, GetClassicMoodTarget(hwnd) == 2 && g_moodPeepListCount > 0);
+}
+
+void ApplyClassicMoods(HWND hwnd)
+{
+    int values[PEEP_MOOD_COUNT]{};
+    ReadClassicMoodEdits(hwnd, values);
+
+    int target = GetClassicMoodTarget(hwnd);
+    DWORD peepPtr = (target == 2) ? GetClassicMoodSelectedPeep(hwnd) : 0;
+
+    ModCommand c{};
+    c.type = CMD_SET_MOODS;
+    c.id = (unsigned int)target;
+    c.extraData = peepPtr;
+    for (int i = 0; i < PEEP_MOOD_COUNT; i++) c.moodValues[i] = values[i];
+    EnqueueCommand(c);
+
+    if (g_moodLockEnabled) {
+        g_moodLockTarget = target;
+        g_moodLockPeep = peepPtr;
+        for (int i = 0; i < PEEP_MOOD_COUNT; i++) g_moodLockValues[i] = values[i];
+    }
+}
+
 LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
@@ -2203,23 +3398,25 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         g_tabHwnd = CreateWindowExA(0, WC_TABCONTROLA, "",
             WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
-            8, 32, 455, 535, hwnd, (HMENU)IDC_MAIN_TAB, nullptr, nullptr);
+            8, 32, 512, 545, hwnd, (HMENU)IDC_MAIN_TAB, nullptr, nullptr);
 
         const char* tabNames[] = {
-            "Energy/Tech",
+            "Energy",
             "Peeps",
             "Crates",
+            "Moods",
             "Build Changers",
+            "Misc",
             "Help/About"
         };
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 7; i++) {
             TCITEMA tie{};
             tie.mask = TCIF_TEXT;
             tie.pszText = (LPSTR)tabNames[i];
             TabCtrl_InsertItem(g_tabHwnd, i, &tie);
         }
 
-        // --- TAB 0: Energy/Tech ---
+        // --- TAB 0: Energy ---
         CreateWindowA("STATIC", "Direct Wallet Energy Controls (No Script Needed):", WS_CHILD | WS_CLIPSIBLINGS,
             22, 72, 420, 20, hwnd, (HMENU)IDC_LBL_NRG_1, nullptr, nullptr);
         CreateWindowA("BUTTON", "+50,000 Energy", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
@@ -2229,20 +3426,17 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         CreateWindowA("BUTTON", "-50,000 Energy", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
             314, 100, 132, 32, hwnd, (HMENU)IDC_BTN_NRG_SUB_50K, nullptr, nullptr);
 
-        CreateWindowA("STATIC", "Custom Energy Amount (Positive or Negative):", WS_CHILD | WS_CLIPSIBLINGS,
-            22, 149, 420, 20, hwnd, (HMENU)IDC_LBL_NRG_2, nullptr, nullptr);
-        CreateWindowA("EDIT", "100000", WS_CHILD | WS_CLIPSIBLINGS | WS_BORDER | ES_AUTOHSCROLL,
-            22, 174, 215, 26, hwnd, (HMENU)IDC_EDIT_NRG_CUSTOM, nullptr, nullptr);
-        CreateWindowA("BUTTON", "Apply Energy", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
-            247, 172, 199, 30, hwnd, (HMENU)IDC_BTN_NRG_APPLY_CUSTOM, nullptr, nullptr);
+        HWND hChkFreeze = CreateWindowA("BUTTON", "Freeze current energy (income and expenses do not change it)",
+            WS_CHILD | WS_CLIPSIBLINGS | BS_AUTOCHECKBOX,
+            22, 138, 424, 22, hwnd, (HMENU)IDC_CHK_NRG_FREEZE, nullptr, nullptr);
+        SendMessageA(hChkFreeze, BM_SETCHECK, g_freezeEnergy ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        CreateWindowA("BUTTON", "Unlock all tech", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
-            22, 246, 424, 34, hwnd, (HMENU)IDC_BTN_NRG_UNLOCK_ALL_TECH, nullptr, nullptr);
-        CreateWindowA("STATIC",
-            "Discovers @alltech (all theories & blueprints). Note: Avoid using during\n"
-            "the Turakken research mission unless you want an instant win.\n"
-            "Warning: Modifying tech states may cause unwanted engine behavior.",
-            WS_CHILD | WS_CLIPSIBLINGS, 22, 288, 424, 52, hwnd, (HMENU)IDC_LBL_NRG_TECH_NOTE, nullptr, nullptr);
+        CreateWindowA("STATIC", "Custom Energy Amount (Positive or Negative):", WS_CHILD | WS_CLIPSIBLINGS,
+            22, 169, 420, 20, hwnd, (HMENU)IDC_LBL_NRG_2, nullptr, nullptr);
+        CreateWindowA("EDIT", "100000", WS_CHILD | WS_CLIPSIBLINGS | WS_BORDER | ES_AUTOHSCROLL,
+            22, 194, 215, 26, hwnd, (HMENU)IDC_EDIT_NRG_CUSTOM, nullptr, nullptr);
+        CreateWindowA("BUTTON", "Apply Energy", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            247, 192, 199, 30, hwnd, (HMENU)IDC_BTN_NRG_APPLY_CUSTOM, nullptr, nullptr);
 
         // --- TAB 1: Peeps ---
         CreateWindowA("STATIC", "Peep / Droid Species:", WS_CHILD | WS_CLIPSIBLINGS,
@@ -2394,7 +3588,72 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             "Note: Crate auto-maintain is in active development and may yield undesirable results.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 412, 425, 32, hwnd, (HMENU)IDC_LBL_CRATE_MAINTAIN_DISCLAIMER, nullptr, nullptr);
 
-        // --- TAB 3: Build Changers ---
+        // --- TAB 3: Moods ---
+        CreateWindowA("STATIC",
+            "Peep moods (0 = empty, 10000 = full). The game changes moods by itself,\n"
+            "so tick Keep at the bottom to hold the values.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 70, 470, 34, hwnd, (HMENU)IDC_LBL_MOOD_INTRO, nullptr, nullptr);
+
+        {
+            static const char* const moodNames[PEEP_MOOD_COUNT] = {
+                "Mind:", "Body:", "Soul:", "Love:", "Nourishment:", "Sleep:", "Fun:", "Toilet:", "Drunkness:"
+            };
+            static const char* const moodStart[PEEP_MOOD_COUNT] = {
+                "10000", "10000", "10000", "10000", "10000", "10000", "10000", "10000", "0"
+            };
+            for (int i = 0; i < PEEP_MOOD_COUNT; i++) {
+                CreateWindowA("STATIC", moodNames[i], WS_CHILD | WS_CLIPSIBLINGS,
+                    22, 108 + i * 26, 110, 20, hwnd, (HMENU)(IDC_LBL_MOOD_BASE + i), nullptr, nullptr);
+                CreateWindowA("EDIT", moodStart[i], WS_CHILD | WS_CLIPSIBLINGS | WS_BORDER | ES_NUMBER,
+                    134, 105 + i * 26, 76, 23, hwnd, (HMENU)(IDC_EDIT_MOOD_BASE + i), nullptr, nullptr);
+            }
+        }
+
+        CreateWindowA("BUTTON", "All full (happy)", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            22, 344, 150, 28, hwnd, (HMENU)IDC_BTN_MOOD_ALL_FULL, nullptr, nullptr);
+        CreateWindowA("BUTTON", "All empty", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            182, 344, 105, 28, hwnd, (HMENU)IDC_BTN_MOOD_ALL_EMPTY, nullptr, nullptr);
+        CreateWindowA("BUTTON", "Sober", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            297, 344, 85, 28, hwnd, (HMENU)IDC_BTN_MOOD_SOBER, nullptr, nullptr);
+
+        CreateWindowA("STATIC", "Apply to:", WS_CHILD | WS_CLIPSIBLINGS,
+            22, 382, 64, 20, hwnd, (HMENU)IDC_LBL_MOOD_TARGET, nullptr, nullptr);
+        HWND hComboMoodTarget = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST,
+            90, 378, 180, 120, hwnd, (HMENU)IDC_COMBO_MOOD_TARGET, nullptr, nullptr);
+        SendMessageA(hComboMoodTarget, CB_ADDSTRING, 0, (LPARAM)"All residents");
+        SendMessageA(hComboMoodTarget, CB_ADDSTRING, 0, (LPARAM)"All visitors");
+        SendMessageA(hComboMoodTarget, CB_ADDSTRING, 0, (LPARAM)"One Peep");
+        SendMessageA(hComboMoodTarget, CB_SETCURSEL, 0, 0);
+
+        CreateWindowA("BUTTON", "Refresh Peep list", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            280, 378, 165, 28, hwnd, (HMENU)IDC_BTN_MOOD_REFRESH_PEEPS, nullptr, nullptr);
+
+        CreateWindowA("COMBOBOX", "", WS_CHILD | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST | WS_VSCROLL,
+            22, 410, 423, 220, hwnd, (HMENU)IDC_COMBO_MOOD_PEEP, nullptr, nullptr);
+
+        CreateWindowA("BUTTON", "Apply moods now", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            22, 442, 205, 30, hwnd, (HMENU)IDC_BTN_MOOD_APPLY, nullptr, nullptr);
+        CreateWindowA("BUTTON", "Read values", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            237, 442, 208, 30, hwnd, (HMENU)IDC_BTN_MOOD_READ, nullptr, nullptr);
+
+        CreateWindowA("BUTTON", "Keep these moods applied",
+            WS_CHILD | WS_CLIPSIBLINGS | BS_AUTOCHECKBOX,
+            22, 478, 200, 22, hwnd, (HMENU)IDC_CHK_MOOD_KEEP, nullptr, nullptr);
+
+        HWND hComboMoodRate = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST,
+            228, 474, 150, 160, hwnd, (HMENU)IDC_COMBO_MOOD_RATE, nullptr, nullptr);
+        for (int i = 0; i < MOOD_RATE_COUNT; i++) {
+            SendMessageA(hComboMoodRate, CB_ADDSTRING, 0, (LPARAM)kMoodRateLabels[i]);
+        }
+        SendMessageA(hComboMoodRate, CB_SETCURSEL, MoodRateIndex(g_moodLockIntervalMs), 0);
+
+        CreateWindowA("STATIC",
+            "Same nine attributes and the same order as moods.txt:\n"
+            "mind, body, soul, love, nourishment, sleep, fun, toilet, drunkness.\n"
+            "Drunkness 0 = sober. 1.01 / 1.01b only.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 504, 423, 48, hwnd, (HMENU)IDC_LBL_MOOD_NOTE, nullptr, nullptr);
+
+        // --- TAB 4: Build Changers ---
         HWND hComboBuildCat = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST,
             22, 70, 200, 220, hwnd, (HMENU)IDC_COMBO_BUILD_CAT, nullptr, nullptr);
         for (int i = 0; i < BUILD_CATEGORY_COUNT; i++) {
@@ -2427,7 +3686,55 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             "Warning: Adjusting build changer settings may cause unwanted engine behavior.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 272, 425, 36, hwnd, (HMENU)IDC_LBL_BUILD_WARNING, nullptr, nullptr);
 
-        // --- TAB 4: Help/About ---
+        // --- TAB 5: Misc ---
+        CreateWindowA("BUTTON", "Unlock all tech", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            22, 72, 424, 34, hwnd, (HMENU)IDC_BTN_MISC_UNLOCK_ALL_TECH, nullptr, nullptr);
+        CreateWindowA("STATIC",
+            "Discovers @alltech (all theories & blueprints). Note: Avoid using during\n"
+            "the Turakken research mission unless you want an instant win.\n"
+            "Warning: Modifying tech states may cause unwanted engine behavior.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 114, 424, 52, hwnd, (HMENU)IDC_LBL_MISC_TECH_NOTE, nullptr, nullptr);
+
+        HWND hChkZeroSeg = CreateWindowA("BUTTON", "Zero-cost new segments (seg_from_scratch_cost = 0)",
+            WS_CHILD | WS_CLIPSIBLINGS | BS_AUTOCHECKBOX,
+            22, 180, 424, 22, hwnd, (HMENU)IDC_CHK_MISC_FREE_SEGMENTS, nullptr, nullptr);
+        SendMessageA(hChkZeroSeg, BM_SETCHECK, g_zeroSegmentCost ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (g_offsets.segFromScratchCost == 0) {
+            EnableWindow(hChkZeroSeg, FALSE);
+        }
+        CreateWindowA("STATIC",
+            "Sets the build changer seg_from_scratch_cost to 0, so new and repaired\n"
+            "segments cost no energy. Clear the box to put the old price back.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 208, 424, 44, hwnd, (HMENU)IDC_LBL_MISC_SEG_NOTE, nullptr, nullptr);
+
+        HWND hChkPlants = CreateWindowA("BUTTON", "Plants grow 10x faster (biodeck trees)",
+            WS_CHILD | WS_CLIPSIBLINGS | BS_AUTOCHECKBOX,
+            22, 272, 424, 22, hwnd, (HMENU)IDC_CHK_MISC_FAST_PLANTS, nullptr, nullptr);
+        SendMessageA(hChkPlants, BM_SETCHECK, g_fastPlantGrowth ? BST_CHECKED : BST_UNCHECKED, 0);
+        CreateWindowA("STATIC",
+            "Hooks the tree growth update (Tree.cpp) and makes each growth step\n"
+            "10 times bigger, so growing trees on the biodeck reach full size\n"
+            "faster. Clear the box to put the normal growth back. 1.01 / 1.01b only.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 300, 424, 58, hwnd, (HMENU)IDC_LBL_MISC_PLANT_NOTE, nullptr, nullptr);
+
+        CreateWindowA("BUTTON", "Harvest all trees on the biodeck", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            22, 366, 424, 30, hwnd, (HMENU)IDC_BTN_MISC_HARVEST_ALL, nullptr, nullptr);
+        CreateWindowA("STATIC",
+            "Harvests every plant on the biodeck. The game drops each plant's\n"
+            "resources as crates. It works through the plants one at a time, so\n"
+            "the game does not get flooded with crates. 1.01 / 1.01b only.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 402, 424, 40, hwnd, (HMENU)IDC_LBL_MISC_HARVEST_NOTE, nullptr, nullptr);
+
+        HWND hChkCrateRot = CreateWindowA("BUTTON", "Disable crate rot",
+            WS_CHILD | WS_CLIPSIBLINGS | BS_AUTOCHECKBOX,
+            22, 448, 424, 22, hwnd, (HMENU)IDC_CHK_MISC_CRATE_ROT, nullptr, nullptr);
+        SendMessageA(hChkCrateRot, BM_SETCHECK, g_disableCrateRot ? BST_CHECKED : BST_UNCHECKED, 0);
+        CreateWindowA("STATIC",
+            "Keeps the build changer CARGO_ROT_RATE at 0, so crates never rot.\n"
+            "Clear the box to put the original rate back. 1.01 / 1.01b only.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 472, 424, 34, hwnd, (HMENU)IDC_LBL_MISC_ROT_NOTE, nullptr, nullptr);
+
+        // --- TAB 6: Help/About ---
         char helpBuf[768];
         sprintf_s(helpBuf,
             "Startopia Cheeseburger Menu v1.5.3 (Classic Win32 UI)\n"
@@ -2437,8 +3744,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             "• [%s] : Show / Hide this Menu Overlay\n"
             "• Edit plugins\\StartopiaCheeseburger.ini to toggle ImGui, Console, or Hotkey\n"
             "• Deck 0 = Sub Deck | Deck 1 = Leisure | Deck 2 = Bio\n"
-            "• Cargo Bay Routing: Crates route straight to your Cargo Bay if built\n"
-            "  (otherwise falling back to your chosen Tile X / Tile Y / Deck).\n"
+            "• Crates drop on your chosen Tile X / Tile Y / Deck.\n"
             "• Auto-Maintain: Still in active development; may yield undesirable results.\n",
             g_offsets.versionLabel,
             g_config.hotkeyName);
@@ -2448,7 +3754,38 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         SetChildFont(hwnd);
         SyncPeepControlsForSelection();
         SyncCrateControlsForSelection();
+        UpdateClassicMoodPeepList(hwnd);
+        SetTimer(hwnd, CLASSIC_MOOD_TIMER_ID, 200, nullptr);
         SwitchMenuTab(0);
+        break;
+    }
+
+    case WM_TIMER: {
+        if (wParam == CLASSIC_MOOD_TIMER_ID && g_tabHwnd != nullptr) {
+            if (TabCtrl_GetCurSel(g_tabHwnd) == 3) {
+                if (g_moodReadReady) {
+                    g_moodReadReady = false;
+                    SetClassicMoodEdits(hwnd, g_moodReadValues);
+                }
+
+                static int s_lastMoodPeepCount = -1;
+                if (s_lastMoodPeepCount != g_moodPeepListCount) {
+                    s_lastMoodPeepCount = g_moodPeepListCount;
+                    UpdateClassicMoodPeepList(hwnd);
+                }
+
+                // Follow a rate picked in the ImGui menu.
+                HWND hRate = GetDlgItem(hwnd, IDC_COMBO_MOOD_RATE);
+                int rateSel = MoodRateIndex(g_moodLockIntervalMs);
+                if (hRate != nullptr && (int)SendMessageA(hRate, CB_GETCURSEL, 0, 0) != rateSel) {
+                    SendMessageA(hRate, CB_SETCURSEL, rateSel, 0);
+                }
+            }
+            else {
+                // Reset the cache, so a later visit rebuilds the list.
+                if (g_moodReadReady) g_moodReadReady = false;
+            }
+        }
         break;
     }
 
@@ -2509,11 +3846,79 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 EnqueueCommand({ CMD_ADD_ENERGY, val, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
         }
-        else if (id == IDC_CHK_NRG_FREE_SEGMENTS && code == BN_CLICKED) {
-            g_freeNewSegments = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_NRG_FREE_SEGMENTS), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        else if (id == IDC_CHK_NRG_FREEZE && code == BN_CLICKED) {
+            SetEnergyFreeze(SendMessageA(GetDlgItem(hwnd, IDC_CHK_NRG_FREEZE), BM_GETCHECK, 0, 0) == BST_CHECKED);
         }
-        else if (id == IDC_BTN_NRG_UNLOCK_ALL_TECH && code == BN_CLICKED) {
+        else if (id == IDC_CHK_MISC_FREE_SEGMENTS && code == BN_CLICKED) {
+            g_freeNewSegments = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_MISC_FREE_SEGMENTS), BM_GETCHECK, 0, 0) == BST_CHECKED);
+            g_zeroSegmentCost = g_freeNewSegments;
+            LogMsg("[SEG-COST] Zero-cost new segments = %d\n", g_zeroSegmentCost ? 1 : 0);
+            ApplyZeroSegmentCost();
+        }
+        else if (id == IDC_CHK_MISC_FAST_PLANTS && code == BN_CLICKED) {
+            SetFastPlantGrowth(SendMessageA(GetDlgItem(hwnd, IDC_CHK_MISC_FAST_PLANTS), BM_GETCHECK, 0, 0) == BST_CHECKED);
+        }
+        else if (id == IDC_CHK_MISC_CRATE_ROT && code == BN_CLICKED) {
+            g_disableCrateRot = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_MISC_CRATE_ROT), BM_GETCHECK, 0, 0) == BST_CHECKED);
+            LogMsg("[ROT] Disable crate rot = %d\n", g_disableCrateRot ? 1 : 0);
+            ApplyCrateRotFreeze();
+        }
+        else if (id == IDC_BTN_MISC_HARVEST_ALL && code == BN_CLICKED) {
+            EnqueueCommand({ CMD_HARVEST_ALL_TREES, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
+        }
+        else if (id == IDC_BTN_MISC_UNLOCK_ALL_TECH && code == BN_CLICKED) {
             EnqueueCommand({ CMD_UNLOCK_ALL_TECH, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
+        }
+        else if (id == IDC_BTN_MOOD_ALL_FULL && code == BN_CLICKED) {
+            int vals[PEEP_MOOD_COUNT]{};
+            for (int i = 0; i < PEEP_MOOD_COUNT; i++) vals[i] = PEEP_MOOD_MAX;
+            vals[8] = 0; // Drunkness: 0 = sober
+            SetClassicMoodEdits(hwnd, vals);
+        }
+        else if (id == IDC_BTN_MOOD_ALL_EMPTY && code == BN_CLICKED) {
+            int vals[PEEP_MOOD_COUNT]{};
+            SetClassicMoodEdits(hwnd, vals);
+        }
+        else if (id == IDC_BTN_MOOD_SOBER && code == BN_CLICKED) {
+            int vals[PEEP_MOOD_COUNT]{};
+            ReadClassicMoodEdits(hwnd, vals);
+            vals[8] = 0;
+            SetClassicMoodEdits(hwnd, vals);
+        }
+        else if (id == IDC_COMBO_MOOD_TARGET && code == CBN_SELCHANGE) {
+            UpdateClassicMoodPeepList(hwnd);
+        }
+        else if (id == IDC_BTN_MOOD_REFRESH_PEEPS && code == BN_CLICKED) {
+            EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
+        }
+        else if (id == IDC_BTN_MOOD_APPLY && code == BN_CLICKED) {
+            ApplyClassicMoods(hwnd);
+        }
+        else if (id == IDC_BTN_MOOD_READ && code == BN_CLICKED) {
+            ModCommand c{};
+            c.type = CMD_READ_MOODS;
+            c.id = (unsigned int)GetClassicMoodTarget(hwnd);
+            c.extraData = (c.id == 2) ? GetClassicMoodSelectedPeep(hwnd) : 0;
+            EnqueueCommand(c);
+        }
+        else if (id == IDC_COMBO_MOOD_RATE && code == CBN_SELCHANGE) {
+            int sel = (int)SendMessageA(GetDlgItem(hwnd, IDC_COMBO_MOOD_RATE), CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < MOOD_RATE_COUNT) {
+                g_moodLockIntervalMs = kMoodRates[sel];
+                g_moodLockTickMs = 0;
+                LogMsg("[MOODS] Keep rate set to %u ms\n", g_moodLockIntervalMs);
+            }
+        }
+        else if (id == IDC_CHK_MOOD_KEEP && code == BN_CLICKED) {
+            g_moodLockEnabled = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_MOOD_KEEP), BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (g_moodLockEnabled) {
+                int vals[PEEP_MOOD_COUNT]{};
+                ReadClassicMoodEdits(hwnd, vals);
+                g_moodLockTarget = GetClassicMoodTarget(hwnd);
+                g_moodLockPeep = (g_moodLockTarget == 2) ? GetClassicMoodSelectedPeep(hwnd) : 0;
+                for (int i = 0; i < PEEP_MOOD_COUNT; i++) g_moodLockValues[i] = vals[i];
+                g_moodLockTickMs = 0;
+            }
         }
         else if (id == IDC_COMBO_PEEP_TYPE && code == CBN_SELCHANGE) {
             SyncPeepControlsForSelection();
@@ -2723,7 +4128,7 @@ void CreateClassicMenuWindow(HMODULE hModule)
         "StartopiaStandaloneCheatMenu",
         "Startopia Cheeseburger Menu",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        35, 35, 488, 610,
+        35, 35, 545, 620,
         nullptr, nullptr, hModule, nullptr
     );
 
@@ -2844,8 +4249,8 @@ void RenderImGuiMenuContents()
     ImGui::Separator();
 
     if (ImGui::BeginTabBar("CheeseburgerTabs")) {
-        // --- TAB 0: Energy/Tech ---
-        if (ImGui::BeginTabItem("Energy/Tech")) {
+        // --- TAB 0: Energy ---
+        if (ImGui::BeginTabItem("Energy")) {
             ImGui::Spacing();
             ImGui::TextUnformatted("Direct Wallet Energy Controls (No Script Needed):");
             ImGui::Spacing();
@@ -2863,6 +4268,11 @@ void RenderImGuiMenuContents()
             }
 
             ImGui::Spacing();
+            if (ImGui::Checkbox("Freeze current energy (income and expenses do not change it)", &g_freezeEnergy)) {
+                SetEnergyFreeze(g_freezeEnergy);
+            }
+
+            ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
 
@@ -2874,20 +4284,6 @@ void RenderImGuiMenuContents()
             if (ImGui::Button("Apply Energy", ImVec2(218, 26)) && customEnergy != 0) {
                 EnqueueCommand({ CMD_ADD_ENERGY, customEnergy, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
             }
-
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            if (ImGui::Button("Unlock all tech", ImVec2(510, 36))) {
-                EnqueueCommand({ CMD_UNLOCK_ALL_TECH, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
-            }
-            ImGui::TextWrapped(
-                "Discovers @alltech (all theories & blueprints). Note: Avoid using "
-                "during the Turakken research mission unless you want an instant win.");
-            ImGui::Spacing();
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f),
-                "Warning: Modifying tech or simulation states may cause unwanted engine behavior.");
 
             ImGui::EndTabItem();
         }
@@ -3073,6 +4469,12 @@ void RenderImGuiMenuContents()
                     g_peepMaintainRules[i].targetCount = 0;
                 }
             }
+            if (ImGui::Button("Save Peep Maintain Rules to INI", ImVec2(510, 24))) {
+                SaveAutoMaintainToIni();
+            }
+            ImGui::TextWrapped(
+                "Writes the current peep and crate maintain rules to the plugin INI. "
+                "The mod loads them at the next game start.");
 
             ImGui::Spacing();
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f),
@@ -3220,8 +4622,7 @@ void RenderImGuiMenuContents()
             ImGui::Separator();
             ImGui::Spacing();
             ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f),
-                "Station Cargo Inventory (15s Refresh | %s):",
-                g_hasActiveCargoBay ? "Cargo Bay Routing Active" : "Deck Fallback");
+                "Station Cargo Inventory (15s Refresh | Deck Spawn):");
             ImGui::SameLine(405.0f);
             if (ImGui::SmallButton("Refresh##Crate")) {
                 EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
@@ -3297,6 +4698,9 @@ void RenderImGuiMenuContents()
                     g_crateMaintainRules[i].enabled = false;
                     g_crateMaintainRules[i].targetCount = 0;
                 }
+            }
+            if (ImGui::Button("Save Crate Maintain Rules to INI", ImVec2(510, 24))) {
+                SaveAutoMaintainToIni();
             }
 
             ImGui::Spacing();
@@ -3398,7 +4802,226 @@ void RenderImGuiMenuContents()
             ImGui::EndTabItem();
         }
 
-        // --- TAB 4: Help/About ---
+        // --- TAB: Moods ---
+        if (ImGui::BeginTabItem("Moods")) {
+            static int moodValues[PEEP_MOOD_COUNT] = { 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 0 };
+            static int moodTarget = 0;      // 0 = residents, 1 = visitors, 2 = one Peep
+            static int moodPeepSel = 0;
+
+            ImGui::TextUnformatted("Set the nine Peep moods (0 = empty, 10000 = full):");
+            ImGui::Spacing();
+
+            for (int i = 0; i < PEEP_MOOD_COUNT; i++) {
+                ImGui::SetNextItemWidth(330.0f);
+                ImGui::SliderInt(g_moodLabels[i], &moodValues[i], 0, PEEP_MOOD_MAX);
+            }
+
+            ImGui::Spacing();
+            if (ImGui::Button("All full (happy)", ImVec2(150, 26))) {
+                for (int i = 0; i < PEEP_MOOD_COUNT; i++) moodValues[i] = PEEP_MOOD_MAX;
+                moodValues[8] = 0; // Drunkness: 0 = sober
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("All empty", ImVec2(110, 26))) {
+                for (int i = 0; i < PEEP_MOOD_COUNT; i++) moodValues[i] = 0;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Sober", ImVec2(80, 26))) {
+                moodValues[8] = 0;
+            }
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            ImGui::TextUnformatted("Who do the moods apply to?");
+            ImGui::RadioButton("All residents", &moodTarget, 0);
+            ImGui::SameLine();
+            ImGui::RadioButton("All visitors", &moodTarget, 1);
+            ImGui::SameLine();
+            ImGui::RadioButton("One Peep", &moodTarget, 2);
+
+            if (moodTarget == 2) {
+                if (ImGui::Button("Refresh Peep list", ImVec2(160, 26))) {
+                    EnqueueCommand({ CMD_REFRESH_CENSUS, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("%d Peep(s) on the station", g_moodPeepListCount);
+
+                if (g_moodPeepListCount <= 0) {
+                    ImGui::TextDisabled("No Peeps found yet. Load a map, then click Refresh Peep list.");
+                }
+                else {
+                    if (moodPeepSel < 0 || moodPeepSel >= g_moodPeepListCount) moodPeepSel = 0;
+
+                    char preview[96]{};
+                    sprintf_s(preview, "%s (%s)",
+                        PeepSpeciesLabel(g_moodPeepList[moodPeepSel].species),
+                        g_moodPeepList[moodPeepSel].resident ? "Resident" : "Visitor");
+
+                    ImGui::SetNextItemWidth(330.0f);
+                    if (ImGui::BeginCombo("##MoodPeepCombo", preview)) {
+                        for (int i = 0; i < g_moodPeepListCount; i++) {
+                            char item[96]{};
+                            sprintf_s(item, "%s (%s)##MoodPeep%d",
+                                PeepSpeciesLabel(g_moodPeepList[i].species),
+                                g_moodPeepList[i].resident ? "Resident" : "Visitor", i);
+                            if (ImGui::Selectable(item, i == moodPeepSel)) moodPeepSel = i;
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
+            }
+
+            ImGui::Spacing();
+            DWORD selPeep = (moodPeepSel >= 0 && moodPeepSel < g_moodPeepListCount)
+                ? g_moodPeepList[moodPeepSel].ptr : 0;
+
+            if (ImGui::Button("Apply moods now", ImVec2(170, 32))) {
+                ModCommand c{};
+                c.type = CMD_SET_MOODS;
+                c.id = (unsigned int)moodTarget;
+                c.extraData = (moodTarget == 2) ? selPeep : 0;
+                for (int i = 0; i < PEEP_MOOD_COUNT; i++) c.moodValues[i] = moodValues[i];
+                EnqueueCommand(c);
+
+                if (g_moodLockEnabled) {
+                    g_moodLockTarget = moodTarget;
+                    g_moodLockPeep = (moodTarget == 2) ? selPeep : 0;
+                    for (int i = 0; i < PEEP_MOOD_COUNT; i++) g_moodLockValues[i] = moodValues[i];
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Read values", ImVec2(140, 32))) {
+                ModCommand c{};
+                c.type = CMD_READ_MOODS;
+                c.id = (unsigned int)moodTarget;
+                c.extraData = (moodTarget == 2) ? selPeep : 0;
+                EnqueueCommand(c);
+            }
+
+            if (g_moodReadReady) {
+                g_moodReadReady = false;
+                for (int i = 0; i < PEEP_MOOD_COUNT; i++) moodValues[i] = g_moodReadValues[i];
+            }
+
+            ImGui::Spacing();
+            if (ImGui::Checkbox("Keep these moods applied", &g_moodLockEnabled)) {
+                if (g_moodLockEnabled) {
+                    g_moodLockTarget = moodTarget;
+                    g_moodLockPeep = (moodTarget == 2) ? selPeep : 0;
+                    for (int i = 0; i < PEEP_MOOD_COUNT; i++) g_moodLockValues[i] = moodValues[i];
+                    g_moodLockTickMs = 0;
+                }
+            }
+
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Rate:");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(130.0f);
+            int rateIdx = MoodRateIndex(g_moodLockIntervalMs);
+            if (ImGui::BeginCombo("##MoodKeepRate", kMoodRateLabels[rateIdx])) {
+                for (int i = 0; i < MOOD_RATE_COUNT; i++) {
+                    if (ImGui::Selectable(kMoodRateLabels[i], i == rateIdx)) {
+                        g_moodLockIntervalMs = kMoodRates[i];
+                        g_moodLockTickMs = 0;
+                        LogMsg("[MOODS] Keep rate set to %u ms\n", g_moodLockIntervalMs);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+
+            ImGui::Spacing();
+            ImGui::TextWrapped(
+                "The game changes Peep moods all the time, so one press may fade in seconds. "
+                "Tick Keep these moods applied to hold the values. Set how often it rewrites "
+                "them with the list next to the box. 3 s is the safe default; 1 s is faster but "
+                "may make a large station slow. Drunkness at 0 is sober. "
+                "The mood list uses the same nine attributes and the same order as moods.txt: "
+                "mind, body, soul, love, nourishment, sleep, fun, toilet, drunkness. "
+                "1.01 / 1.01b only.");
+
+            ImGui::EndTabItem();
+        }
+
+        // --- TAB 4: Misc ---
+        if (ImGui::BeginTabItem("Misc")) {
+            ImGui::Spacing();
+            if (ImGui::Button("Unlock all tech", ImVec2(510, 36))) {
+                EnqueueCommand({ CMD_UNLOCK_ALL_TECH, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
+            }
+            ImGui::TextWrapped(
+                "Discovers @alltech (all theories & blueprints). Note: Avoid using "
+                "during the Turakken research mission unless you want an instant win.");
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f),
+                "Warning: Modifying tech or simulation states may cause unwanted engine behavior.");
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            if (g_offsets.segFromScratchCost == 0) {
+                ImGui::TextDisabled("Zero-cost new segments: not supported on this game build (address unknown).");
+            }
+            else {
+                ImGui::Checkbox("Zero-cost new segments", &g_zeroSegmentCost);
+                ImGui::TextWrapped(
+                    "Sets the build changer seg_from_scratch_cost to 0, so new and repaired "
+                    "segments cost no energy. The game may reset the price on mission events; "
+                    "the mod writes 0 again. Clear the box to put the old price back.");
+            }
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            if (ImGui::Checkbox("Faster plant growth (biodeck trees)", &g_fastPlantGrowth)) {
+                SetFastPlantGrowth(g_fastPlantGrowth);
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(120.0f);
+            int growthMult = g_plantGrowthMultiplier;
+            if (ImGui::InputInt("Speed (1-10x)##PlantGrowth", &growthMult, 1, 1)) {
+                g_plantGrowthMultiplier = ClampInt(growthMult, 1, 10);
+                if (g_fastPlantGrowth) SetFastPlantGrowth(true);
+            }
+            if (g_plantGrowthMultiplier < 1) g_plantGrowthMultiplier = 1;
+            if (g_plantGrowthMultiplier > 10) g_plantGrowthMultiplier = 10;
+            ImGui::TextWrapped(
+                "Hooks the tree growth update (Tree.cpp) and makes each growth step faster, "
+                "so growing trees on the biodeck reach full size sooner. Set the speed to 1 for "
+                "normal growth, or up to 10 for the fastest. Clear the box to turn the hook off. "
+                "1.01 / 1.01b only.");
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            if (ImGui::Button("Harvest all trees on the biodeck", ImVec2(510, 34))) {
+                EnqueueCommand({ CMD_HARVEST_ALL_TREES, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
+            }
+            ImGui::TextWrapped(
+                "Harvests every plant on the biodeck. The game drops each plant's resources as "
+                "crates. It works through the plants one at a time, so the game does not get "
+                "flooded with crates. 1.01 / 1.01b only.");
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            if (ImGui::Checkbox("Disable crate rot", &g_disableCrateRot)) {
+                LogMsg("[ROT] Disable crate rot = %d\n", g_disableCrateRot ? 1 : 0);
+                ApplyCrateRotFreeze();
+            }
+            ImGui::TextWrapped(
+                "Keeps the build changer CARGO_ROT_RATE at 0, so crates never rot. "
+                "Clear the box to put the original rate back. 1.01 / 1.01b only.");
+
+            ImGui::EndTabItem();
+        }
+
+        // --- TAB 5: Help/About ---
         if (ImGui::BeginTabItem("Help/About")) {
             ImGui::Spacing();
             ImGui::TextUnformatted("Startopia Cheeseburger Menu v1.5.3 (Plugin Edition)");
@@ -3410,7 +5033,7 @@ void RenderImGuiMenuContents()
             ImGui::BulletText("INI File : plugins\\StartopiaCheeseburger.ini (auto-generated)");
             ImGui::BulletText("Decks : 0 = Sub Deck | 1 = Leisure | 2 = Bio");
             ImGui::BulletText("Station Census : Refreshes every 15s (or click Refresh)");
-            ImGui::BulletText("Cargo Bay Routing : Spawns crates directly into your Cargo Bay if built");
+            ImGui::BulletText("Crate Spawn : Drops crates on your chosen Tile X / Tile Y / Deck");
             ImGui::Spacing();
             ImGui::TextWrapped(
                 "Note: Peep and crate auto-maintain features are in active development "
@@ -3554,6 +5177,8 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
         }
     }
 
+    InstallTreeGrowthHook();
+
     if (g_gameHwnd == nullptr) {
         for (int attempt = 0; attempt < 40 && g_gameHwnd == nullptr; attempt++) {
             g_gameHwnd = FindStartopiaMainWindow();
@@ -3566,6 +5191,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
             pOriginalGameWndProc = (WNDPROC)SetWindowLongPtrA(g_gameHwnd, GWLP_WNDPROC, (LONG_PTR)SubclassGameWndProc);
             SetTimer(g_gameHwnd, GAME_QUEUE_TIMER_ID, 100, nullptr);
             SetTimer(g_gameHwnd, GAME_CENSUS_TIMER_ID, CENSUS_REFRESH_MS, nullptr);
+            SetTimer(g_gameHwnd, GAME_FREEZE_TIMER_ID, 10, nullptr);
         }
         LogMsg("Attached paced command queue (100ms) & census timer (15s) to HWND: 0x%p\n", g_gameHwnd);
     }
