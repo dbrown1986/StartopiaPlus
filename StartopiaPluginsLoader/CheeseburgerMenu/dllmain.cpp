@@ -75,8 +75,12 @@ static RECT g_savedMenuRect = { 35, 35, 580, 650 };
 int ClampInt(int val, int minVal, int maxVal);
 void LoadAutoMaintainFromIni();
 void SaveAutoMaintainToIni();
+void LoadMiscOptionsFromIni();
+void SaveMiscOptionsToIni();
 void ProcessCommandQueueOnMainThread();
 void ApplyEnergyFreeze();
+void ApplyZeroSegmentCost();
+void ApplyCrateRotFreeze();
 void SetFastPlantGrowth(bool enable);
 void RefreshLiveEntityCounts(void* pPlayer);
 void EvaluateAutoMaintainRules(void* pPlayer);
@@ -193,6 +197,7 @@ struct GameOffsets {
     DWORD treeFirstGrowRate;  // DAT_007de5a0 "TREE_FIRST_GROW_RATE" (registered only, not read)
     DWORD treeUpdate;         // FUN_0044cd10 per-tree growth update (tree + 0x7E growth value)
     DWORD plantHarvest;       // FUN_0041c900 plant harvest drop (same call the player right-click uses)
+    DWORD crateDestroy;       // FUN_004063b0 crate destroy (puff effect, then remove the entity)
 };
 
 // Profile 0: Startopia Retail 1.00 (TimeDateStamp: 0x3B1043EA)
@@ -216,7 +221,8 @@ static const GameOffsets OFFSETS_RETAIL_1_00 = {
     0x00000000, // segFromScratchCost (unknown in 1.00)
     0x00000000, // treeFirstGrowRate (unknown in 1.00)
     0x00000000, // treeUpdate (unknown in 1.00)
-    0x00000000  // plantHarvest (unknown in 1.00)
+    0x00000000, // plantHarvest (unknown in 1.00)
+    0x00000000  // crateDestroy (unknown in 1.00)
 };
 
 // Profile 1: Startopia 1.01/1.01b (Retail/Steam/GOG) (TimeDateStamp: 0x3B727110)
@@ -240,7 +246,8 @@ static const GameOffsets OFFSETS_STEAM_1_01 = {
     0x005B5670, // DAT_009b5670 seg_from_scratch_cost (0x009B5670 - 0x00400000)
     0x003DE5A0, // DAT_007de5a0 TREE_FIRST_GROW_RATE (0x007DE5A0 - 0x00400000)
     0x0004CD10, // FUN_0044cd10 tree growth update (0x0044CD10 - 0x00400000)
-    0x0001C900  // FUN_0041c900 plant harvest drop (0x0041C900 - 0x00400000)
+    0x0001C900, // FUN_0041c900 plant harvest drop (0x0041C900 - 0x00400000)
+    0x000063B0  // FUN_004063b0 crate destroy (0x004063B0 - 0x00400000)
 };
 
 // Profile 2: Startopia 1.01.1-b3 (Non-Debug)
@@ -264,7 +271,8 @@ static const GameOffsets OFFSETS_1_01_1_B3 = {
     0x00000000, // segFromScratchCost (unknown in 1.01.1-b3)
     0x00000000, // treeFirstGrowRate (unknown in 1.01.1-b3)
     0x00000000, // treeUpdate (unknown in 1.01.1-b3)
-    0x00000000  // plantHarvest (unknown in 1.01.1-b3)
+    0x00000000, // plantHarvest (unknown in 1.01.1-b3)
+    0x00000000  // crateDestroy (unknown in 1.01.1-b3)
 };
 
 // Profile 3: Startopia 1.01.1-b3_debug
@@ -288,7 +296,8 @@ static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
     0x00000000, // segFromScratchCost (unknown in 1.01.1-b3_debug)
     0x00000000, // treeFirstGrowRate (unknown in 1.01.1-b3_debug)
     0x00000000, // treeUpdate (unknown in 1.01.1-b3_debug)
-    0x00000000  // plantHarvest (unknown in 1.01.1-b3_debug)
+    0x00000000, // plantHarvest (unknown in 1.01.1-b3_debug)
+    0x00000000  // crateDestroy (unknown in 1.01.1-b3_debug)
 };
 
 // Profile 4: 1.02 Experimental Patch (startopia.exe_5.c)
@@ -312,7 +321,8 @@ static const GameOffsets OFFSETS_1_02_EXP = {
     0x00000000, // segFromScratchCost (unknown in 1.02)
     0x00000000, // treeFirstGrowRate (unknown in 1.02)
     0x00000000, // treeUpdate (unknown in 1.02)
-    0x00000000  // plantHarvest (unknown in 1.02)
+    0x00000000, // plantHarvest (unknown in 1.02)
+    0x00000000  // crateDestroy (unknown in 1.02)
 };
 
 GameOffsets g_offsets = OFFSETS_STEAM_1_01;
@@ -477,6 +487,7 @@ void LoadOrCreateIniConfig()
 
     g_menuVisible = g_config.showMenuOnStart;
 
+    LoadMiscOptionsFromIni();
     LoadAutoMaintainFromIni();
 }
 
@@ -966,6 +977,62 @@ void SaveAutoMaintainToIni()
     }
 
     LogMsg("[INI] Saved %d auto-maintain rule(s) to %s\n", saved, g_iniPath);
+}
+
+// ==============================================================================
+// Save / load the Misc tab check boxes
+// The Save button in the Misc tab writes the box states to the plugin INI.
+// The DLL loads them again at the next game start. The plant growth hook needs
+// the game running, so the load only sets the flags and the game timer turns the
+// hook on.
+// ==============================================================================
+static bool g_pendingMiscApply = false;
+
+void LoadMiscOptionsFromIni()
+{
+    if (g_iniPath[0] == 0) return;
+
+    char buf[64]{};
+
+    GetPrivateProfileStringA("Misc", "ZeroSegmentCost", "false", buf, sizeof(buf), g_iniPath);
+    g_zeroSegmentCost = ParseIniBool(buf, false);
+    g_freeNewSegments = g_zeroSegmentCost;
+
+    GetPrivateProfileStringA("Misc", "FastPlantGrowth", "false", buf, sizeof(buf), g_iniPath);
+    g_fastPlantGrowth = ParseIniBool(buf, false);
+
+    GetPrivateProfileStringA("Misc", "PlantGrowthSpeed", "10", buf, sizeof(buf), g_iniPath);
+    g_plantGrowthMultiplier = ClampInt(atoi(buf), 1, 10);
+
+    GetPrivateProfileStringA("Misc", "DisableCrateRot", "false", buf, sizeof(buf), g_iniPath);
+    g_disableCrateRot = ParseIniBool(buf, false);
+
+    // The game timer does the memory writes and the hook install.
+    g_pendingMiscApply = true;
+
+    LogMsg("[INI] Loaded Misc options: zero-cost segments=%d, faster plants=%d (x%d), no crate rot=%d\n",
+        g_zeroSegmentCost ? 1 : 0, g_fastPlantGrowth ? 1 : 0,
+        g_plantGrowthMultiplier, g_disableCrateRot ? 1 : 0);
+}
+
+void SaveMiscOptionsToIni()
+{
+    if (g_iniPath[0] == 0) {
+        LogMsg("[INI] No INI path, Misc options not saved.\n");
+        return;
+    }
+
+    char speedBuf[16]{};
+    sprintf_s(speedBuf, "%d", ClampInt(g_plantGrowthMultiplier, 1, 10));
+
+    WritePrivateProfileStringA("Misc", "ZeroSegmentCost", g_zeroSegmentCost ? "true" : "false", g_iniPath);
+    WritePrivateProfileStringA("Misc", "FastPlantGrowth", g_fastPlantGrowth ? "true" : "false", g_iniPath);
+    WritePrivateProfileStringA("Misc", "PlantGrowthSpeed", speedBuf, g_iniPath);
+    WritePrivateProfileStringA("Misc", "DisableCrateRot", g_disableCrateRot ? "true" : "false", g_iniPath);
+
+    LogMsg("[INI] Saved Misc options to %s: zero-cost segments=%d, faster plants=%d (x%d), no crate rot=%d\n",
+        g_iniPath, g_zeroSegmentCost ? 1 : 0, g_fastPlantGrowth ? 1 : 0,
+        g_plantGrowthMultiplier, g_disableCrateRot ? 1 : 0);
 }
 
 // Fast non-VirtualQuery pointer sanity check (for hot-path SEH-guarded loops)
@@ -1474,7 +1541,8 @@ enum CommandType {
     CMD_REFRESH_CENSUS,
     CMD_HARVEST_ALL_TREES,
     CMD_SET_MOODS,
-    CMD_READ_MOODS
+    CMD_READ_MOODS,
+    CMD_REMOVE_DAMAGED_CRATES
 };
 
 struct ModCommand {
@@ -2571,6 +2639,134 @@ void ProcessHarvestQueue()
 }
 
 // ==============================================================================
+// Remove All Damaged Goods Crates
+// Damaged Goods is cargo id 17: the cargo table row "Damaged Goods Crate" is
+// built with id 0x11 (startopia_part_01.txt ~line 17878). The crate keeps that
+// id at crate + 0x77 (FUN_004061b0 and FUN_004063e0 both read it there).
+// FUN_004063b0 is the engine's own "this crate is gone" path: it makes the puff
+// effect on the crate tile with FUN_0040e030(0x13, deck, position, 0), then calls
+// FUN_004b2570. FUN_004b2570 is the generic entity destroy (it calls the entity
+// destructor and frees it, startopia_part_03.txt ~line 27728). The engine uses
+// FUN_004063b0 on crates at startopia_part_04.txt ~line 27778.
+// The scan walks the whole entity table, so every deck and segment is covered,
+// and the owner handle is never checked.
+// ==============================================================================
+static std::vector<void*> g_crateRemovalQueue;
+static bool g_crateRemovalActive = false;
+static int  g_crateRemovalDone = 0;
+static int  g_crateRemovalFailed = 0;
+
+static const int CRATES_REMOVED_PER_TICK = 1;
+
+static int ReadCrateCargoId(BYTE* pEnt)
+{
+    int cargoId = *(int*)(pEnt + 0x77);
+    if (cargoId >= 1 && cargoId <= 17) return cargoId;
+    return GetEntitySubTypeId(pEnt, 2);
+}
+
+void RemoveAllDamagedGoodsCrates(void* pPlayer)
+{
+    (void)pPlayer;
+
+    if (g_offsets.crateDestroy == 0) {
+        LogMsg("[DAMAGED] No crate destroy address for this game version.\n");
+        return;
+    }
+
+    DWORD tableVA = ResolveLiveEntityTableVA();
+    if (tableVA == 0) {
+        LogMsg("[DAMAGED] Entity table not found, nothing removed.\n");
+        return;
+    }
+
+    g_crateRemovalQueue.clear();
+    g_crateRemovalActive = false;
+    g_crateRemovalDone = 0;
+    g_crateRemovalFailed = 0;
+
+    DWORD* entitySlots = (DWORD*)tableVA;
+    int queued = 0;
+
+    __try {
+        for (int slot = 1; slot < MAX_ENTITY_SLOTS; slot++) {
+            BYTE* pEnt = (BYTE*)entitySlots[(size_t)slot * 2];
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x100)) continue; // stale table slot
+
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x18) != 0) continue; // destroyed or departing
+
+            if (GetEntityClassId(pEnt) != 2) continue; // 2 = crate / portable
+            if (ReadCrateCargoId(pEnt) != 17) continue; // 17 = Damaged Goods
+
+            g_crateRemovalQueue.push_back(pEnt);
+            queued++;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[DAMAGED] Scan stopped early (exception). %d crate(s) queued.\n", queued);
+    }
+
+    if (queued == 0) {
+        LogMsg("[DAMAGED] No damaged goods crates on the station.\n");
+        return;
+    }
+
+    g_crateRemovalActive = true;
+    LogMsg("[DAMAGED] Queued %d damaged goods crate(s). One crate every 0.1 s.\n", queued);
+}
+
+// Called from the 0.1 s game timer. Removes one crate per tick, so a big pile
+// of damaged goods does not stun the game.
+void ProcessCrateRemovalQueue()
+{
+    if (!g_crateRemovalActive) return;
+
+    void* pPlayer = *(void**)(g_baseAddress + g_offsets.playerPtr);
+    if (pPlayer == nullptr) {
+        g_crateRemovalQueue.clear();
+        g_crateRemovalActive = false;
+        LogMsg("[DAMAGED] Stopped: no active map. Removed %d crate(s).\n", g_crateRemovalDone);
+        return;
+    }
+
+    typedef void(__fastcall* tDestroyCrate)(void* crate);
+    tDestroyCrate destroyCrate = (tDestroyCrate)(g_baseAddress + g_offsets.crateDestroy);
+
+    int batch = 0;
+    while (!g_crateRemovalQueue.empty() && batch < CRATES_REMOVED_PER_TICK) {
+        BYTE* pEnt = (BYTE*)g_crateRemovalQueue.back();
+        g_crateRemovalQueue.pop_back();
+        batch++;
+
+        __try {
+            // The crate may be gone since the scan. Check it again before use.
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x100)) continue;
+
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x18) != 0) continue;
+
+            if (GetEntityClassId(pEnt) != 2) continue;
+            if (ReadCrateCargoId(pEnt) != 17) continue;
+
+            destroyCrate(pEnt);
+            g_crateRemovalDone++;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_crateRemovalFailed++;
+        }
+    }
+
+    if (g_crateRemovalQueue.empty()) {
+        g_crateRemovalActive = false;
+        LogMsg("[DAMAGED] Done. Removed %d crate(s), failed %d.\n",
+            g_crateRemovalDone, g_crateRemovalFailed);
+    }
+}
+
+// ==============================================================================
 // Peep Mood Writer (game main thread only)
 // ==============================================================================
 // The nine mood floats live at `peep + 0x186` (FUN_004bcfa0 / FUN_004bde10).
@@ -2709,6 +2905,12 @@ static int ExecuteReadMoods(int targetKind, DWORD targetPeep, int outValues[PEEP
 // ==============================================================================
 void ProcessCommandQueueOnMainThread()
 {
+    if (g_pendingMiscApply) {
+        g_pendingMiscApply = false;
+        // A saved plant growth setting needs the game code, so hook it here and not at load.
+        if (g_fastPlantGrowth) SetFastPlantGrowth(true);
+    }
+
     ApplyZeroSegmentCost();
     ApplyCrateRotFreeze();
     ApplyEnergyFreeze();
@@ -2729,6 +2931,9 @@ void ProcessCommandQueueOnMainThread()
 
     // Harvest runs a few plants per timer tick, not the whole deck at once.
     ProcessHarvestQueue();
+
+    // Damaged goods removal works off one crate per timer tick.
+    ProcessCrateRemovalQueue();
 
     // "Keep applied": rewrite the chosen moods at a slow pace, because the
     // game's own mood simulation changes them all the time. The pass itself is
@@ -2784,6 +2989,9 @@ void ProcessCommandQueueOnMainThread()
             break;
         case CMD_HARVEST_ALL_TREES:
             HarvestAllBiodeckTrees(pPlayer);
+            break;
+        case CMD_REMOVE_DAMAGED_CRATES:
+            RemoveAllDamagedGoodsCrates(pPlayer);
             break;
         case CMD_SET_MOODS: {
             int applied = ExecuteSetMoods((int)cmd.id, (DWORD)cmd.extraData, cmd.moodValues, false);
@@ -2916,6 +3124,8 @@ enum MenuControlIDs {
     IDC_BTN_CRATE_STEP_PLUS10,
     IDC_BTN_CRATE_CLEAR_MAINTAIN,
     IDC_LBL_CRATE_MAINTAIN_DISCLAIMER,
+    IDC_BTN_CRATE_REMOVE_DAMAGED,
+    IDC_LBL_CRATE_REMOVE_DAMAGED_NOTE,
 
     IDC_COMBO_BUILD_CAT = 4001,
     IDC_EDIT_BUILD_SEARCH,
@@ -2937,6 +3147,7 @@ enum MenuControlIDs {
     IDC_LBL_MISC_HARVEST_NOTE,
     IDC_CHK_MISC_CRATE_ROT,
     IDC_LBL_MISC_ROT_NOTE,
+    IDC_BTN_MISC_SAVE_INI,
 
     IDC_LBL_MOOD_INTRO = 7001,
     IDC_EDIT_MOOD_BASE = 7002,     // + 0..8 -> 7002..7010
@@ -3588,6 +3799,14 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             "Note: Crate auto-maintain is in active development and may yield undesirable results.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 412, 425, 32, hwnd, (HMENU)IDC_LBL_CRATE_MAINTAIN_DISCLAIMER, nullptr, nullptr);
 
+        // Damaged goods cleanup
+        CreateWindowA("BUTTON", "Remove all damaged goods crates", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            22, 448, 425, 28, hwnd, (HMENU)IDC_BTN_CRATE_REMOVE_DAMAGED, nullptr, nullptr);
+        CreateWindowA("STATIC",
+            "Finds every damaged goods crate on all decks and segments and removes it.\n"
+            "Ownership is ignored. One crate is removed every 0.1 s.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 482, 425, 36, hwnd, (HMENU)IDC_LBL_CRATE_REMOVE_DAMAGED_NOTE, nullptr, nullptr);
+
         // --- TAB 3: Moods ---
         CreateWindowA("STATIC",
             "Peep moods (0 = empty, 10000 = full). The game changes moods by itself,\n"
@@ -3734,6 +3953,9 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             "Clear the box to put the original rate back. 1.01 / 1.01b only.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 472, 424, 34, hwnd, (HMENU)IDC_LBL_MISC_ROT_NOTE, nullptr, nullptr);
 
+        CreateWindowA("BUTTON", "Save Misc options to INI", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            22, 512, 424, 26, hwnd, (HMENU)IDC_BTN_MISC_SAVE_INI, nullptr, nullptr);
+
         // --- TAB 6: Help/About ---
         char helpBuf[768];
         sprintf_s(helpBuf,
@@ -3862,6 +4084,9 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g_disableCrateRot = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_MISC_CRATE_ROT), BM_GETCHECK, 0, 0) == BST_CHECKED);
             LogMsg("[ROT] Disable crate rot = %d\n", g_disableCrateRot ? 1 : 0);
             ApplyCrateRotFreeze();
+        }
+        else if (id == IDC_BTN_MISC_SAVE_INI && code == BN_CLICKED) {
+            SaveMiscOptionsToIni();
         }
         else if (id == IDC_BTN_MISC_HARVEST_ALL && code == BN_CLICKED) {
             EnqueueCommand({ CMD_HARVEST_ALL_TREES, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
@@ -4015,6 +4240,9 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         else if (id == IDC_BTN_CRATE_STEP_PLUS10 && code == BN_CLICKED) {
             ApplyClassicCrateMaintainStep(hwnd, 10, false, false);
+        }
+        else if (id == IDC_BTN_CRATE_REMOVE_DAMAGED && code == BN_CLICKED) {
+            EnqueueCommand({ CMD_REMOVE_DAMAGED_CRATES, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
         }
         else if (id == IDC_BTN_CRATE_CLEAR_MAINTAIN && code == BN_CLICKED) {
             {
@@ -4707,6 +4935,17 @@ void RenderImGuiMenuContents()
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f),
                 "Disclaimer: Crate auto-maintain is in active development and may produce undesirable results.");
 
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.65f, 1.0f, 0.70f, 1.0f),
+                "Damaged Goods Cleanup:");
+            if (ImGui::Button("Remove all damaged goods crates", ImVec2(510, 28))) {
+                EnqueueCommand({ CMD_REMOVE_DAMAGED_CRATES, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
+            }
+            ImGui::TextWrapped("Finds every damaged goods crate on all decks and segments and removes it. "
+                "Ownership is ignored. One crate is removed every 0.1 s.");
+
             ImGui::EndTabItem();
         }
 
@@ -5017,6 +5256,17 @@ void RenderImGuiMenuContents()
             ImGui::TextWrapped(
                 "Keeps the build changer CARGO_ROT_RATE at 0, so crates never rot. "
                 "Clear the box to put the original rate back. 1.01 / 1.01b only.");
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            if (ImGui::Button("Save Misc options to INI", ImVec2(510, 26))) {
+                SaveMiscOptionsToIni();
+            }
+            ImGui::TextWrapped(
+                "Writes the Misc tab boxes and the plant growth speed to the plugin INI. "
+                "The mod loads them at the next game start.");
 
             ImGui::EndTabItem();
         }

@@ -45,14 +45,77 @@ A self-contained, single-executable Win32 GUI utility (statically linked with `/
 Place compiled 32-bit `.dll` or `.asi` plugins into `<Startopia>\plugins\` to load them automatically on startup.
 
 ### 4. CheeseburgerMenu (`CheeseburgerMenu.dll`)
-*(Named in tribute to Gibbed's "Hamburger Menu" in Deus Ex: Human Revolution)*
+<details>
+  <summary>Click to expand</summary>
 
-An in-game cheat, sandbox manipulation, and live memory-editing overlay powered by **Dear ImGui** (DX11 external overlay) with a **Classic Win32** fallback UI, toggled via **F12** (configurable in `StartopiaCheeseburger.ini`):
-* **Energy & Technology (`Energy/Tech`):** Add/subtract custom energy amounts, enable instant `10,000e` refunds when unlocking new station segments, or execute `@alltech` (`0xFFFFFFFF`) to unlock all research theories and blueprints.
-* **Peep & Droid Spawner (`Peeps`):** Spawn any alien species, Maintenance Scutter (Mk I–III), or Security Scutter onto Deck 0 (Sub Deck), Deck 1 (Leisure), or Deck 2 (Bio) with custom Resident/Visitor status and Skill, Dedication, and Loyalty (`0–5`) stats.
-* **Crate & Portable Spawner (`Crates`):** Spawn all 17 crate/portable categories with alphabetized sub-menus for all 95 Technology crates, 40 Hardplan room flat-packs, 43 Furniture plans, and 19 Droid crates, plus a one-click batch spawn for all 17 types.
-* **Live Station Census & Auto-Maintain:** Scans active entity linked lists every 15 seconds (plus manual refresh) to count hired Residents, Visitors, and station Crates, and automatically spawns paced replacements if counts drop below user-defined targets (`0–999`).
-* **Live Engine Variables (`Build Changers`):** Indexes Startopia's live `BUILD SLONGS` and `BUILD FLOATS` memory lists for real-time filtering, editing, and resetting of game balance variables.
+An in-game cheat, sandbox manipulation, and live memory-editing overlay powered by **Dear ImGui** (DX11 external overlay) with a **Classic Win32** fallback UI, toggled via **F12**
+
+  The Cheeseburger Menu works with Startopia 1.01 and 1.01b.
+  Press F12 to show or hide the menu.
+
+General
+- Show or hide the menu with a hotkey. You can change the hotkey in the plugin INI file.
+- Keep the menu "always on top" of the game window.
+- Pick the ImGui menu (new look) or the classic Windows menu in the INI file.
+- See the game build at the top of the menu.
+
+Energy tab
+- Add 50,000 or 500,000 energy. Take away 50,000 energy.
+- Type any amount of energy, positive or negative, and apply it.
+- Freeze the current energy. Income and expenses then leave the number alone.
+
+Peeps tab
+- Spawn any of 19 species. This includes residents, visitors, droids, and creatures.
+- Pick the deck, the tile, and the number of Peeps (up to 50 at a time).
+- Set each new Peep's skill, dedication, and loyalty (0 to 5).
+- Choose "Resident" to make the game hire the Peep as staff.
+- See a live census: residents and visitors for the chosen species, and the whole station. It refreshes every 15 seconds, or you can refresh it at once.
+- Set an auto-maintain target for each species (up to 999). The mod hires or spawns new Peeps to keep the number at the target.
+- Clear all Peep rules, or save them to the INI file so they load at the next game start.
+
+Crates tab
+- Spawn any of 17 crate types: food, ore, medical, hardware, luxury, junk, litter, bombs, and more.
+- For sub-type crates, pick the exact item:
+	Technology crates: any theory or blueprint.
+	Hardplan crates: any room plan.
+	Furniture crates: any furniture plan.
+	Droid crates: any droid type.
+- Pick the deck, tile, and number of crates. There is also a "Spawn All 17 Types" button.
+- See live crate counts on the station, plus counts for the chosen hardplan or tech sub-type.
+- Set an auto-maintain target for standard crates (up to 999). New crates go to the Cargo Bay if you have one.
+- Clear all crate rules, or save them to the INI file.
+
+Build Changers tab
+- See and change the game's own build changer values (the hidden settings the developers used to tune the game).
+- Filter by 8 groups: Segments & Station, Factory & Cargo, Rooms & Furniture, Droids & Peeps, Combat & AI, Economy & Costs, Environment & Misc.
+- Search by name. Change a value with a slider or a typed number. Reset one value, or reset every visible value, to its default.
+- The list reads the live game values, so changes apply at once.
+
+Moods tab
+- Set the 9 Peep moods: mind, body, soul, love, nourishment, sleep, fun, toilet, and drunkness. 0 is empty, 10000 is full.
+- Buttons: "All full (happy)", "All empty", and "Sober".
+- Apply the moods to all residents, all visitors, or one Peep that you pick from a list.
+- Read the current moods from a Peep into the sliders.
+- "Keep these moods applied" holds the values, because the game changes moods by itself. Pick the rate: 1 second, 3 seconds (safe default), or slower. 3 seconds is safe. 1 second is faster but can slow a large station.
+
+Misc tab
+- Unlock all tech (all theories and blueprints). The menu warns about the Turakken research mission.
+- Zero-cost new segments: new and repaired segments cost no energy. The mod keeps the price at zero if the game resets it. Clear the box to put the old price back.
+- Faster plant growth for biodeck trees: a hook makes each growth step faster. Speed from 1x (normal) to 10x (fastest).
+- Harvest all trees on the biodeck. The game turns the plants into resource crates, one plant at a time. This stops the game from flooding with crates.
+- Disable crate rot: holds the game's cargo rot rate at 0, so crates never rot. Clear the box to put the original rate back.
+Help/About tab
+
+Shows the mod version, build date, game build, the hotkey, and where the INI file is.
+
+Things to know
+- Some actions are paced with timers, so the game does not stutter: spawns, harvests, and the mood keep rate.
+- The mod warns that Peep counting, auto-maintain, and build changer edits are still in development and can give odd results.
+- The peep/crate maintain rules and the general settings live in plugins\StartopiaCheeseburger.ini.
+
+*(Named in tribute to Gibbed's "Hamburger Menu" in Deus Ex: Human Revolution)*
+</details>
+
 
 ### 5. StartopiaAudio (`StartopiaAudio.dll`)
 A high-fidelity audio streaming replacement plugin that bypasses the engine's `22.05 kHz` `.TFA` bottleneck while keeping vanilla `.TFA` SFX, VAL dialogue, and `startopia.exe /tfa` packing intact:
