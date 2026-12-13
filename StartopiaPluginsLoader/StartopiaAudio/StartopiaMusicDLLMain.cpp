@@ -5,6 +5,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winioctl.h>
 #include <mmsystem.h>
 #include <mmreg.h>
 #include <dsound.h>
@@ -94,8 +95,14 @@ static bool                  g_dsbVtableHooked = false;
 static std::string           g_pluginDir;
 static std::string           g_pluginLogPath;
 
-static std::mutex                                    g_silentCacheMutex;
-static std::unordered_map<std::string, std::string>  g_trackToSilentTfaCache;
+struct SilentTfaCacheEntry {
+    std::string path;
+    uint32_t    payloadBytes = 0;
+    double      extraSec = 0.0;
+};
+
+static std::mutex                                              g_silentCacheMutex;
+static std::unordered_map<std::string, SilentTfaCacheEntry>    g_trackToSilentTfaCache;
 
 // Live dialogue/notification ducking scale (1.0f = full volume, 0.40f = ducked during speech)
 static std::atomic<float>    g_engineMusicDuckScale{ 1.0f };
@@ -379,21 +386,115 @@ static double GetCustomTrackDurationSeconds(const std::string& path, CustomAudio
     return 180.0;
 }
 
+// The engine reads a .TFA as: 18-byte WAVEFORMATEX + 4-byte payload size + raw PCM
+// (FUN_006d5c50 / FUN_006d5d80). It then streams for payloadBytes / nAvgBytesPerSec
+// seconds. So the silent stand-in MUST declare a format whose byte rate matches the
+// payload it carries, or the engine's track length differs from the real audio and the
+// music restarts / cuts early. Format is kept at the engine's native 22050 Hz stereo 16-bit.
+static constexpr uint16_t kSilentChannels = 2;
+static constexpr uint16_t kSilentBits = 16;
+static constexpr uint32_t kSilentSampleRate = 22050;
+static constexpr uint16_t kSilentBlockAlign = kSilentChannels * (kSilentBits / 8); // 4 bytes
+static constexpr uint32_t kSilentByteRate = kSilentSampleRate * kSilentBlockAlign; // 88200 B/s
+static constexpr uint32_t kSilentHeaderSize = 22;
+
+// Extra silence that a deck track's silent stand-in carries after the real audio ends.
+// The engine keeps the track "playing" (silently) for this time and only then asks for
+// the next track, so the old song never repeats and the tracks do not overlap.
+// Vanilla Startopia sometimes had about 30 s of silence between deck tracks.
+static constexpr double   kDeckTrackGapSeconds = 30.0;
+
+// Exact payload length for a track of durSec seconds, rounded to a whole PCM block.
+static uint32_t DurationToSilentPayloadBytes(double durSec)
+{
+    if (!(durSec > 0.0) || durSec > 172800.0) durSec = 180.0;
+    double raw = durSec * static_cast<double>(kSilentByteRate);
+    uint64_t bytes = static_cast<uint64_t>(raw + 0.5);
+    uint64_t align = kSilentBlockAlign;
+    bytes = (bytes + align - 1) & ~(align - 1);
+    if (bytes < align) bytes = align;
+    if (bytes > 0xFFFFFFFFull - kSilentHeaderSize) bytes = 0xFFFFFFFFull - kSilentHeaderSize;
+    return static_cast<uint32_t>(bytes);
+}
+
+static bool SilentTfaFileHasSize(const std::string& path, uint32_t payloadBytes)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+    ULONGLONG size = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    return size == static_cast<ULONGLONG>(kSilentHeaderSize) + payloadBytes;
+}
+
+// Writes header + a zero-filled payload of exactly payloadBytes. The payload is only
+// sized (no bytes are written), so this is instant even for long tracks and the file
+// still reads back as silence.
+static bool WriteSilentTfaFile(const std::string& path, uint32_t payloadBytes)
+{
+    uint8_t hdr[kSilentHeaderSize] = {};
+    auto put16 = [&](size_t off, uint16_t v) {
+        hdr[off] = static_cast<uint8_t>(v & 0xFF);
+        hdr[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        };
+    auto put32 = [&](size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) hdr[off + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFF);
+        };
+    put16(0, 1);                 // wFormatTag      = WAVE_FORMAT_PCM
+    put16(2, kSilentChannels);
+    put32(4, kSilentSampleRate);
+    put32(8, kSilentByteRate);
+    put16(12, kSilentBlockAlign);
+    put16(14, kSilentBits);
+    put16(16, 0);                // cbSize          = 0 (engine rejects anything else)
+    put32(18, payloadBytes);
+
+    HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    // NTFS sparse: the zero payload costs no disk space. Ignored on FAT32, where
+    // the file simply takes its full (zeroed) size.
+    DWORD bytesReturned = 0;
+    DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytesReturned, nullptr);
+
+    DWORD written = 0;
+    bool ok = WriteFile(h, hdr, kSilentHeaderSize, &written, nullptr) &&
+        written == kSilentHeaderSize;
+
+    LARGE_INTEGER endPos{};
+    endPos.QuadPart = static_cast<LONGLONG>(kSilentHeaderSize) + payloadBytes;
+    if (ok && SetFilePointerEx(h, endPos, nullptr, FILE_BEGIN) && SetEndOfFile(h)) {
+        ok = true;
+    }
+    else {
+        ok = false;
+    }
+    CloseHandle(h);
+    if (!ok) DeleteFileA(path.c_str());
+    return ok;
+}
+
 static bool GetOrCreateCachedSilentTfa(
     const std::string& customPath,
     CustomAudioExt ext,
-    std::string& outSilentPath)
+    std::string& outSilentPath,
+    double extraSilenceSec = 0.0)
 {
+    InitPluginPaths();
+    if (!(extraSilenceSec > 0.0)) extraSilenceSec = 0.0;
+
     {
         std::lock_guard<std::mutex> lock(g_silentCacheMutex);
         auto it = g_trackToSilentTfaCache.find(customPath);
         if (it != g_trackToSilentTfaCache.end()) {
-            outSilentPath = it->second;
-            return true;
+            if (it->second.extraSec == extraSilenceSec &&
+                SilentTfaFileHasSize(it->second.path, it->second.payloadBytes)) {
+                outSilentPath = it->second.path;
+                return true;
+            }
+            g_trackToSilentTfaCache.erase(it);
         }
     }
-
-    InitPluginPaths();
 
     std::string baseName = customPath;
     size_t slash = baseName.find_last_of("\\/");
@@ -404,47 +505,24 @@ static bool GetOrCreateCachedSilentTfa(
     std::string candidatePath = g_pluginDir + "silent_" + baseName + ".tfa";
 
     double durSec = GetCustomTrackDurationSeconds(customPath, ext);
-    if (durSec < 1.0) durSec = 1.0;
+    double silentSec = durSec + extraSilenceSec;
+    uint32_t payloadBytes = DurationToSilentPayloadBytes(silentSec);
 
-    uint32_t payloadBytes = static_cast<uint32_t>(durSec * 44100.0);
-    payloadBytes = (payloadBytes + 3u) & ~3u;
-
-    uint8_t header22[22] = {
-        0x01, 0x00,             // wFormatTag      = WAVE_FORMAT_PCM (1)
-        0x02, 0x00,             // nChannels       = 2 (Stereo)
-        0x22, 0x56, 0x00, 0x00, // nSamplesPerSec  = 22050
-        0x88, 0x58, 0x01, 0x00, // nAvgBytesPerSec = 88200
-        0x04, 0x00,             // nBlockAlign     = 4
-        0x10, 0x00,             // wBitsPerSample  = 16
-        0x00, 0x00,             // cbSize          = 0
-        0x00, 0x00, 0x00, 0x00  // payloadBytes
-    };
-    *reinterpret_cast<uint32_t*>(header22 + 18) = payloadBytes;
-
-    FILE* fOut = std::fopen(candidatePath.c_str(), "wb");
-    if (!fOut) {
-        LogAudio("[SilentTFA] ERROR: Could not write '%s'\n", candidatePath.c_str());
+    if (!WriteSilentTfaFile(candidatePath, payloadBytes)) {
+        LogAudio("[SilentTFA] ERROR: Could not write '%s' (payloadBytes=%u, %.3fs)\n",
+            candidatePath.c_str(), payloadBytes, silentSec);
         return false;
     }
 
-    std::fwrite(header22, 1, sizeof(header22), fOut);
-    std::vector<uint8_t> zeros(65536, 0);
-    uint32_t remaining = payloadBytes;
-    while (remaining > 0) {
-        size_t chunk = (remaining < zeros.size()) ? remaining : zeros.size();
-        std::fwrite(zeros.data(), 1, chunk, fOut);
-        remaining -= static_cast<uint32_t>(chunk);
-    }
-    std::fclose(fOut);
-
     {
         std::lock_guard<std::mutex> lock(g_silentCacheMutex);
-        g_trackToSilentTfaCache[customPath] = candidatePath;
+        g_trackToSilentTfaCache[customPath] = SilentTfaCacheEntry{ candidatePath, payloadBytes, extraSilenceSec };
     }
 
     outSilentPath = candidatePath;
-    LogAudio("[SilentTFA] Cached '%s' (payloadBytes=%u, %.1fs)\n",
-        candidatePath.c_str(), payloadBytes, durSec);
+    LogAudio("[SilentTFA] Cached '%s' (payloadBytes=%u @ %u B/s = %.3fs, audio=%.3fs, gap=%.1fs)\n",
+        candidatePath.c_str(), payloadBytes, kSilentByteRate,
+        static_cast<double>(payloadBytes) / static_cast<double>(kSilentByteRate), durSec, extraSilenceSec);
     return true;
 }
 
@@ -1138,6 +1216,9 @@ static void ActivateDeckPlayback(int deckId, bool forceRestartFromZero = false)
                 }
                 elapsedTotal -= curDur;
                 ds.currentTrackIdx = (ds.currentTrackIdx + 1) % static_cast<int>(ds.playlist.size());
+                // The silence gap after a deck track does not count as the next track's
+                // play time, so the next track starts at its beginning.
+                if (elapsedTotal <= kDeckTrackGapSeconds) elapsedTotal = 0.0;
                 ds.trackStartTick = now - static_cast<ULONGLONG>(elapsedTotal * 1000.0);
             }
         }
@@ -1149,7 +1230,9 @@ static void ActivateDeckPlayback(int deckId, bool forceRestartFromZero = false)
 
     if (trackExt != CustomAudioExt::None && !trackPath.empty()) {
         LogAudio("[DeckFocus] Deck %d active -> '%s' at %.1fs\n", deckId, trackPath.c_str(), resumeOffsetSec);
-        g_musicPlayer.PlayTrackAtOffset(trackPath, trackExt, resumeOffsetSec, true, forceRestartFromZero);
+        // Deck tracks play once. At the end the player outputs silence until the engine
+        // asks for the next track, so the old song never repeats a few seconds.
+        g_musicPlayer.PlayTrackAtOffset(trackPath, trackExt, resumeOffsetSec, false, forceRestartFromZero);
     }
     else {
         g_musicPlayer.Stop();
@@ -1474,8 +1557,20 @@ static HANDLE WINAPI HookedCreateFileA(
             }
             else if (EndsWith(lower, ".tfa") || EndsWith(lower, ".wav")) {
                 if (ext != CustomAudioExt::None) {
+                    // Deck tracks get a silent gap after the real audio, so the engine
+                    // waits before it asks for the next track.
+                    double gapSec = 0.0;
+                    ParseMusicTxtPlaylists();
+                    {
+                        std::string stem = ExtractStemLower(lpFileName);
+                        std::lock_guard<std::mutex> lock(g_deckMutex);
+                        if (g_stemToDeckMap.find(stem) != g_stemToDeckMap.end()) {
+                            gapSec = kDeckTrackGapSeconds;
+                        }
+                    }
+
                     std::string silentPath;
-                    const char* silentTarget = GetOrCreateCachedSilentTfa(customPath, ext, silentPath)
+                    const char* silentTarget = GetOrCreateCachedSilentTfa(customPath, ext, silentPath, gapSec)
                         ? silentPath.c_str()
                         : matchingTfa.c_str();
 

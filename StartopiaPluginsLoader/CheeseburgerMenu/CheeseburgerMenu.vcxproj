@@ -160,7 +160,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="buffer.c" />
-    <ClCompile Include="dllmain.cpp" />
+    <ClCompile Include="CheeseburgerMenuDLLMain.cpp" />
     <ClCompile Include="hde32.c" />
     <ClCompile Include="hook.c" />
     <ClCompile Include="imgui.cpp" />

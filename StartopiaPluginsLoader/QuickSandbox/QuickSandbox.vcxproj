@@ -144,7 +144,7 @@
     <ClInclude Include="MinHook.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="dllmain.cpp" />
+    <ClCompile Include="QuickSandboxDLLMain.cpp" />
   </ItemGroup>
   <ItemGroup>
     <Library Include="libMinHook.x86.lib" />

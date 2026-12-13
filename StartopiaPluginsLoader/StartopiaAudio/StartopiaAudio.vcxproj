@@ -146,7 +146,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="buffer.c" />
-    <ClCompile Include="dllmain.cpp" />
+    <ClCompile Include="StartopiaMusicDLLMain.cpp" />
     <ClCompile Include="hde32.c" />
     <ClCompile Include="hook.c" />
     <ClCompile Include="stb_vorbis.c" />
