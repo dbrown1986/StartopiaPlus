@@ -13,7 +13,7 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "CheeseburgerMenu", "Startop
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "QuickSandbox", "StartopiaPluginsLoader\QuickSandbox\QuickSandbox.vcxproj", "{980BFB44-F6D6-468F-AEFA-00DE39ADA336}"
 EndProject
-Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StartopiaAudio", "StartopiaPluginsLoader\StartopiaAudio\StartopiaAudio.vcxproj", "{54F42553-CB34-44E9-B050-03891152FAA5}"
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StartopiaMusic", "StartopiaPluginsLoader\StartopiaAudio\StartopiaAudio.vcxproj", "{54F42553-CB34-44E9-B050-03891152FAA5}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StartopiaDisplay", "StartopiaPluginsLoader\StartopiaDisplay\StartopiaDisplay.vcxproj", "{24C8E0F1-A3F6-42C5-A711-16583EED49F7}"
 EndProject
@@ -106,6 +106,13 @@ Global
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{61EAAACD-B1FB-418B-B78E-EB8C7B5461F5} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{980BFB44-F6D6-468F-AEFA-00DE39ADA336} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{54F42553-CB34-44E9-B050-03891152FAA5} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{24C8E0F1-A3F6-42C5-A711-16583EED49F7} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{F3C2A905-6057-48B5-BE8D-354E7406C841} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {C7CF89B3-A2D3-463F-B28A-C7AFED9B37F4}
