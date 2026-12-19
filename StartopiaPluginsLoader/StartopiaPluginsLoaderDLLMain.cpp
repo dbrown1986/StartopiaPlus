@@ -201,6 +201,39 @@ static std::string GetGameDirectory()
     return (slash != std::string::npos) ? dir.substr(0, slash + 1) : ".\\";
 }
 
+// -----------------------------------------------------------------------------
+// Supported game builds. The loader itself is version independent: it only
+// needs the game folder and loads every plugin from plugins\. The build table
+// is used to report which game build is running and to keep the SafeDisc
+// launcher guard working on every build.
+// -----------------------------------------------------------------------------
+struct GameBuild { const char* name; DWORD timeDateStamp; };
+static const GameBuild kGameBuilds[] = {
+    { "1.01",               0x3B727110 },
+    { "1.00",               0x3B1043EA },
+    { "1.01.1-b3",          0x60985B0A },
+    { "1.01.1-b3_debug",    0x625AC486 },
+    { "1.02",               0x4129209B },
+};
+
+static const char* DetectGameBuild(DWORD* outTimeStamp)
+{
+    DWORD timeStamp = 0;
+    __try {
+        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(GetModuleHandleA(nullptr));
+        auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const BYTE*>(dos) + dos->e_lfanew);
+        timeStamp = nt->FileHeader.TimeDateStamp;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        timeStamp = 0;
+    }
+    if (outTimeStamp) *outTimeStamp = timeStamp;
+    for (const GameBuild& b : kGameBuilds) {
+        if (b.timeDateStamp == timeStamp) return b.name;
+    }
+    return nullptr;
+}
+
 static bool IsSafeDiscStubProcess()
 {
     char exePath[MAX_PATH] = {};
@@ -262,6 +295,17 @@ static void LoadAllPlugins()
 
     std::string logPath = gameDir + "StartopiaPlugins.log";
     FILE* logFile = std::fopen(logPath.c_str(), "w");
+
+    DWORD gameTimeStamp = 0;
+    const char* gameBuild = DetectGameBuild(&gameTimeStamp);
+    if (logFile) {
+        if (gameBuild) {
+            std::fprintf(logFile, "[INFO] Startopia %s (TimeDateStamp=0x%08X)\n", gameBuild, gameTimeStamp);
+        } else {
+            std::fprintf(logFile, "[WARN] Unknown Startopia build (TimeDateStamp=0x%08X); loading plugins anyway\n",
+                gameTimeStamp);
+        }
+    }
 
     const char* patterns[2] = { "*.dll", "*.asi" };
     std::vector<std::string> candidateFiles;

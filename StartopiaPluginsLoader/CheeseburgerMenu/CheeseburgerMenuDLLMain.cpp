@@ -1,3 +1,6 @@
+// Cheeseburger Menu plugin for StartopiaPluginsLoader.dll.
+// Loads from the plugins folder and works across all versions of Startopia.
+
 #include <windows.h>
 #include <commctrl.h>
 #include <d3d11.h>
@@ -75,8 +78,12 @@ static RECT g_savedMenuRect = { 35, 35, 580, 650 };
 int ClampInt(int val, int minVal, int maxVal);
 void LoadAutoMaintainFromIni();
 void SaveAutoMaintainToIni();
+void LoadMiscOptionsFromIni();
+void SaveMiscOptionsToIni();
 void ProcessCommandQueueOnMainThread();
 void ApplyEnergyFreeze();
+void ApplyZeroSegmentCost();
+void ApplyCrateRotFreeze();
 void SetFastPlantGrowth(bool enable);
 void RefreshLiveEntityCounts(void* pPlayer);
 void EvaluateAutoMaintainRules(void* pPlayer);
@@ -191,14 +198,35 @@ struct GameOffsets {
     DWORD storeCrate;        // FUN_0044a460: send crate to the Cargo Bay (droid pickup); 0 = disabled
     DWORD segFromScratchCost; // DAT_009b5670 "seg_from_scratch_cost" (energy price of a new segment)
     DWORD treeFirstGrowRate;  // DAT_007de5a0 "TREE_FIRST_GROW_RATE" (registered only, not read)
-    DWORD treeUpdate;         // FUN_0044cd10 per-tree growth update (tree + 0x7E growth value)
+    DWORD treeUpdate;         // FUN_0044cd10 per-tree growth update (growth value at treeGrowthOffset)
     DWORD plantHarvest;       // FUN_0041c900 plant harvest drop (same call the player right-click uses)
+    DWORD crateDestroy;       // FUN_004063b0 crate destroy (puff effect, then remove the entity)
+    DWORD crateRotCheck;      // FUN_004063e0 apply-rot callback (this, float); hooked to a no-op
+    DWORD yieldTable;         // 16-byte {idA, idB, countA, countB} plant yield table (0 = none)
+    DWORD treeGrowthOffset;   // growth float inside the tree object (0x7E, or 0x82 in 1.01.1-b3)
+    DWORD crateIdOffset;      // cargo id inside the crate object (0x77, or 0x7B in 1.01.1-b3)
+    DWORD peepBucketBase;     // class-1 owned Peep bucket base; live count is at +2 (1.01: 0x1AE1D, 1.00: 0x1AE14)
+    DWORD cargoBayBucketBase; // class-8 room bucket base; Cargo Bay list head is at +10*10 (1.01: 0x1B0CF, 1.00: 0x1B0C6)
 };
 
 // Profile 0: Startopia Retail 1.00 (TimeDateStamp: 0x3B1043EA)
+// All values below were checked against the Ghidra dump startopia.exe_1.00.c:
+//   AddEnergy       FUN_0049ec90  (message 0x35, "add energy")
+//   DiscoverTech    FUN_004fcb50  (called with 0xFFFFFFFE in 1.00)
+//   SpawnPeep       FUN_004347b0  (one function serves SP and MP in 1.00)
+//   SpawnPortable   FUN_00402c90  (message 0x28)
+//   GetPlayerSector FUN_004d5890
+//   Player          DAT_009a7c9c
+//   Slong/Float list DAT_007eb458 / DAT_007eb454
+//   Entity slots    DAT_007ff544  (8-byte slots, same layout as 1.01 DAT_0080c02c)
+//   StoreCrate      FUN_00449800  (same body as 1.01 FUN_0044a460)
+//   Seg cost        DAT_009a85e8  (build changer seg_from_scratch_cost)
+//   Tree update     FUN_0044b8f0  (same body as 1.01 FUN_0044cd10)
+//   Plant harvest   FUN_0041c580  (same body as 1.01 FUN_0041c900)
+//   Crate destroy   FUN_004062e0  (puff 0x43800000, same as 1.01 FUN_004063b0)
 static const GameOffsets OFFSETS_RETAIL_1_00 = {
     "Retail 1.00",
-    0x00000000, // deductEnergy (disabled)
+    0x00000000, // deductEnergy (disabled; zero-cost segments do not need it)
     0x0009EC90, // FUN_0049ec90
     0x000FCB50, // FUN_004fcb50
     0x000347B0, // FUN_004347b0
@@ -211,12 +239,19 @@ static const GameOffsets OFFSETS_RETAIL_1_00 = {
     0x005A7C9C, // DAT_009a7c9c
     0x003EB458, // DAT_007eb458
     0x003EB454, // DAT_007eb454
-    0x00000000, // Auto-resolved via FUN_004028c0 pattern / hook
-    0x00000000, // storeCrate (unknown in 1.00)
-    0x00000000, // segFromScratchCost (unknown in 1.00)
-    0x00000000, // treeFirstGrowRate (unknown in 1.00)
-    0x00000000, // treeUpdate (unknown in 1.00)
-    0x00000000  // plantHarvest (unknown in 1.00)
+    0x003FF544, // DAT_007ff544 entity slot array
+    0x00049800, // FUN_00449800 crate -> Cargo Bay store message
+    0x005A85E8, // DAT_009a85e8 seg_from_scratch_cost
+    0x00000000, // treeFirstGrowRate (no such build changer in 1.00)
+    0x0004B8F0, // FUN_0044b8f0 tree growth update
+    0x0001C580, // FUN_0041c580 plant harvest drop
+    0x000062E0, // FUN_004062e0 crate destroy
+    0x00006310, // FUN_00406310 rot apply (this, float); threshold _DAT_00730a5c = 0.3
+    0x003B6100, // DAT_007b6100 plant yield table (16-byte rows: idA, idB, countA, countB)
+    0x0000007E, // tree growth float at tree + 0x7E
+    0x00000077, // crate cargo id at crate + 0x77
+    0x0001AE14, // peep owned-count bucket base (count at +2)
+    0x0001B0C6  // Cargo Bay room bucket base (10-byte buckets)
 };
 
 // Profile 1: Startopia 1.01/1.01b (Retail/Steam/GOG) (TimeDateStamp: 0x3B727110)
@@ -240,10 +275,27 @@ static const GameOffsets OFFSETS_STEAM_1_01 = {
     0x005B5670, // DAT_009b5670 seg_from_scratch_cost (0x009B5670 - 0x00400000)
     0x003DE5A0, // DAT_007de5a0 TREE_FIRST_GROW_RATE (0x007DE5A0 - 0x00400000)
     0x0004CD10, // FUN_0044cd10 tree growth update (0x0044CD10 - 0x00400000)
-    0x0001C900  // FUN_0041c900 plant harvest drop (0x0041C900 - 0x00400000)
+    0x0001C900, // FUN_0041c900 plant harvest drop (0x0041C900 - 0x00400000)
+    0x000063B0, // FUN_004063b0 crate destroy (0x004063B0 - 0x00400000)
+    0x000063E0, // FUN_004063e0 rot apply (0x004063E0 - 0x00400000)
+    0x003C28F0, // DAT_007c28f0 plant yield table (16-byte rows: idA, idB, countA, countB)
+    0x0000007E, // tree growth float at tree + 0x7E
+    0x00000077, // crate cargo id at crate + 0x77
+    0x0001AE1D, // peep owned-count bucket base (count at +2)
+    0x0001B0CF  // Cargo Bay room bucket base (10-byte buckets)
 };
 
 // Profile 2: Startopia 1.01.1-b3 (Non-Debug)
+// All new values checked against the Ghidra dump startopia.exe_1.01.1-b3.c:
+//   StoreCrate      FUN_006a50b0  (message 0xb)
+//   Seg cost        DAT_00bf6480  (seg_from_scratch_cost)
+//   TreeFirstRate   DAT_00c02ad8  (TREE_FIRST_GROW_RATE)
+//   Tree update     FUN_006af4f0  (calls FUN_005d96b0; growth at tree + 0x82)
+//   Plant harvest   FUN_005d96b0
+//   Crate destroy   FUN_0058bb00
+//   Rot apply       FUN_0058b2b0  (threshold 0.3, cargo 0xb/0xc/0x11)
+// This build has no CARGO_ROT_RATE build changer string, so crate rot is
+// stopped through crateRotCheck instead.
 static const GameOffsets OFFSETS_1_01_1_B3 = {
     "1.01.1-b3",
     0x00000000, // deductEnergy (disabled)
@@ -259,19 +311,34 @@ static const GameOffsets OFFSETS_1_01_1_B3 = {
     0x007E7C2C, // DAT_00be7c2c
     0x0067632C, // DAT_00a7632c
     0x00676330, // DAT_00a76330
-    0x006A306C, // DAT_00aa306c
-    0x00000000, // storeCrate (unknown in 1.01.1-b3)
-    0x00000000, // segFromScratchCost (unknown in 1.01.1-b3)
-    0x00000000, // treeFirstGrowRate (unknown in 1.01.1-b3)
-    0x00000000, // treeUpdate (unknown in 1.01.1-b3)
-    0x00000000  // plantHarvest (unknown in 1.01.1-b3)
+    0x00695B14, // DAT_00a95b14 entity slot array (FUN_005727a0: [*handle * 2])
+    0x002A50B0, // FUN_006a50b0 crate -> Cargo Bay store message (message 0xb)
+    0x007F6480, // DAT_00bf6480 seg_from_scratch_cost
+    0x00802AD8, // DAT_00c02ad8 TREE_FIRST_GROW_RATE (registered only, not read)
+    0x002AF4F0, // FUN_006af4f0 tree growth update (0x006AF4F0 - 0x00400000)
+    0x001D96B0, // FUN_005d96b0 plant harvest drop (0x005D96B0 - 0x00400000)
+    0x0018BB00, // FUN_0058bb00 crate destroy (0x0058BB00 - 0x00400000)
+    0x0018B2B0, // FUN_0058b2b0 rot apply (0x0058B2B0 - 0x00400000)
+    0x00415788, // DAT_00815788 plant yield table (16-byte rows: idA, idB, countA, countB)
+    0x00000082, // tree growth float at tree + 0x82 (layout is +4 in this build)
+    0x0000007B, // crate cargo id at crate + 0x7B (layout is +4 in this build)
+    0x0001AE1D, // peep owned-count bucket base (count at +2)
+    0x0001B0CF  // Cargo Bay room bucket base (10-byte buckets)
 };
 
 // Profile 3: Startopia 1.01.1-b3_debug
+// All new values checked against the Ghidra dump startopia.exe_1.01.1-b3_debug.c:
+//   StoreCrate      FUN_006aa050  (message 0xb)
+//   Seg cost        DAT_00c039e0  (seg_from_scratch_cost)
+//   TreeFirstRate   DAT_00c10038  (TREE_FIRST_GROW_RATE)
+//   Tree update     FUN_006b44c0  (calls FUN_005ddf50; growth at tree + 0x82)
+//   Plant harvest   FUN_005ddf50
+//   Crate destroy   FUN_0058fb20
+//   Rot apply       FUN_0058f2d0  (threshold 0.3, cargo 0xb/0xc/0x11)
 static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
     "1.01.1-b3_debug",
-    0x001AEA80, // FUN_005aea80
-    0x001AEEC0, // FUN_005aeec0
+    0x00000000, // deductEnergy (disabled: zero-cost segments do not need it)
+    0x001AEEC0, // FUN_005aeec0 (message 0x35 = add energy)
     0x002A0430, // FUN_006a0430
     0x0022E2B0, // FUN_0062e2b0
     0x0022E3D0, // FUN_0062e3d0
@@ -283,36 +350,67 @@ static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
     0x007F5170, // DAT_00bf5170
     0x0068387C, // DAT_00a8387c
     0x00683880, // DAT_00a83880
-    0x006B05B8, // DAT_00ab05b8
-    0x00000000, // storeCrate (unknown in 1.01.1-b3_debug)
-    0x00000000, // segFromScratchCost (unknown in 1.01.1-b3_debug)
-    0x00000000, // treeFirstGrowRate (unknown in 1.01.1-b3_debug)
-    0x00000000, // treeUpdate (unknown in 1.01.1-b3_debug)
-    0x00000000  // plantHarvest (unknown in 1.01.1-b3_debug)
+    0x006A306C, // DAT_00aa306c entity slot array (FUN_00576c10: [*handle * 2])
+    0x002AA050, // FUN_006aa050 crate -> Cargo Bay store message (message 0xb)
+    0x008039E0, // DAT_00c039e0 seg_from_scratch_cost
+    0x00810038, // DAT_00c10038 TREE_FIRST_GROW_RATE (registered only, not read)
+    0x002B44C0, // FUN_006b44c0 tree growth update (0x006B44C0 - 0x00400000)
+    0x001DDF50, // FUN_005ddf50 plant harvest drop (0x005DDF50 - 0x00400000)
+    0x0018FB20, // FUN_0058fb20 crate destroy (0x0058FB20 - 0x00400000)
+    0x0018F2D0, // FUN_0058f2d0 rot apply (0x0058F2D0 - 0x00400000)
+    0x00422948, // DAT_00822948 plant yield table (16-byte rows: idA, idB, countA, countB)
+    0x00000082, // tree growth float at tree + 0x82 (layout is +4 in this build)
+    0x0000007B, // crate cargo id at crate + 0x7B (layout is +4 in this build)
+    0x0001AE1D, // peep owned-count bucket base (count at +2)
+    0x0001B0CF  // Cargo Bay room bucket base (10-byte buckets)
 };
 
-// Profile 4: 1.02 Experimental Patch (startopia.exe_5.c)
+// Profile 4: 1.02 Experimental Patch
+// All values checked against the Ghidra dump startopia.exe_1.02.c and the
+// message ids the engine sends for each command:
+//   AddEnergy       FUN_004bdb50  (message 0x35)
+//   DiscoverTech    FUN_005320c0  (message 0x31)
+//   SpawnPeepSP     FUN_0043c820  (message 0x1a)
+//   SpawnPeepMP     FUN_0043cac0  (direct spawn, same role as 1.01 FUN_00435320)
+//   SpawnPortable   FUN_004033c0  (message 0x28)
+//   GetPlayerSector FUN_004fb130
+//   StoreCrate      FUN_00454bb0  (message 0xb)
+//   Seg cost        DAT_00a7b250  (seg_from_scratch_cost)
+//   TreeFirstRate   DAT_00936238  (TREE_FIRST_GROW_RATE)
+//   Tree update     FUN_00456a70  (calls FUN_00421960; growth at tree + 0x7E)
+//   Plant harvest   FUN_00421960
+//   Crate destroy   FUN_00406f40
+//   Rot apply       FUN_00406f90  (threshold 0.3, cargo 0xb/0xc/0x11)
+//   Rot rate        DAT_00915338  (CARGO_ROT_RATE, live build changer)
+//   Build lists     DAT_00950688 (slongs) / DAT_00950684 (floats)
 static const GameOffsets OFFSETS_1_02_EXP = {
     "1.02 Experimental",
     0x00000000, // deductEnergy (disabled)
-    0x00104A00, // scriptAddEnergy  (FUN_00504a00)
-    0x001A5850, // discoverTech     (FUN_005a5850)
-    0x0003EDF0, // spawnPeepSP      (FUN_0043edf0)
-    0x0003EC20, // spawnPeepMP      (FUN_0043ec20)
-    0x00006960, // spawnPortable    (FUN_00406960)
+    0x000BDB50, // scriptAddEnergy  (FUN_004bdb50, message 0x35)
+    0x001320C0, // discoverTech     (FUN_005320c0, message 0x31)
+    0x0003C820, // spawnPeepSP      (FUN_0043c820, message 0x1a)
+    0x0003CAC0, // spawnPeepMP      (FUN_0043cac0, direct spawn)
+    0x000033C0, // spawnPortable    (FUN_004033c0, message 0x28)
     0x000FB130, // getPlayerSector  (FUN_004fb130)
     0x00000000, // packCoords
     0x00000000, // speciesTable
-    0x00676FA4, // flagMpMode       (DAT_00a76fa4)
+    0x00677804, // flagMpMode       (DAT_00a77804, network session flag)
     0x00676100, // playerPtr        (DAT_00a76100)
-    0x0048C540, // buildSlongsList  (PTR_FUN_0088c540)
-    0x0048C588, // buildFloatsList  (PTR_FUN_0088c588)
-    0x0040C02C, // Entity slot table
-    0x00000000, // storeCrate (unknown in 1.02)
-    0x00000000, // segFromScratchCost (unknown in 1.02)
-    0x00000000, // treeFirstGrowRate (unknown in 1.02)
-    0x00000000, // treeUpdate (unknown in 1.02)
-    0x00000000  // plantHarvest (unknown in 1.02)
+    0x00550688, // buildSlongsList  (DAT_00950688, BUILD SLONGS list head)
+    0x00550684, // buildFloatsList  (DAT_00950684, BUILD FLOATS list head)
+    0x0056478C, // DAT_0096478c entity slot array (handle * 8 bytes)
+    0x00054BB0, // FUN_00454bb0 crate -> Cargo Bay store message (message 0xb)
+    0x0067B250, // DAT_00a7b250 seg_from_scratch_cost
+    0x00536238, // DAT_00936238 TREE_FIRST_GROW_RATE (registered only, not read)
+    0x00056A70, // FUN_00456a70 tree growth update
+    0x00021960, // FUN_00421960 plant harvest drop
+    0x00006F40, // FUN_00406f40 crate destroy
+    0x00006F90, // FUN_00406f90 rot apply (this, float)
+    0x0051B188, // DAT_0091b188 plant yield table (16-byte rows: idA, idB, countA, countB)
+    0x0000007E, // tree growth float at tree + 0x7E
+    0x00000077, // crate cargo id at crate + 0x77
+    0x0001AE1D, // peep owned-count bucket base (count at +2)
+    0x0001B0CF  // Cargo Bay room bucket base (10-byte buckets)
 };
 
 GameOffsets g_offsets = OFFSETS_STEAM_1_01;
@@ -343,41 +441,47 @@ void DetectGameVersion()
         timeStamp = 0;
     }
 
-    const BYTE sigSehPrologue[] = { 0x6A, 0xFF, 0x68 };
+    // Repacked builds keep the code bytes but may change the PE TimeDateStamp.
+    // These are the first 8 bytes of the AddEnergy function in each build.
+    const BYTE sig100[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x28, 0x39 };
+    const BYTE sig101[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0xD8, 0xF7 };
+    const BYTE sig102[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x08, 0x3F };
+    const BYTE sigB3[]  = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x8D, 0x07 };
+    const BYTE sigB3D[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0xCD, 0xA7 };
 
-    // 1. Retail 1.00 (TimeStamp 0x3B1043EA or AddEnergy at 0x0009EC90)
-    if (timeStamp == 0x3B1043EA ||
-        CheckBytesAtRVA(OFFSETS_RETAIL_1_00.scriptAddEnergy, sigSehPrologue, sizeof(sigSehPrologue))) {
+    if (timeStamp == 0x3B1043EA) {
         g_offsets = OFFSETS_RETAIL_1_00;
     }
-    // 2. Retail 1.01 & Steam 1.01 (TimeStamp 0x3B727110 or AddEnergy at 0x000A0F60)
-    else if (timeStamp == 0x3B727110 ||
-        CheckBytesAtRVA(OFFSETS_STEAM_1_01.scriptAddEnergy, sigSehPrologue, sizeof(sigSehPrologue))) {
+    else if (timeStamp == 0x3B727110) {
         g_offsets = OFFSETS_STEAM_1_01;
     }
-    // 3. 1.02 Experimental
-    else if (CheckBytesAtRVA(OFFSETS_1_02_EXP.scriptAddEnergy, sigSehPrologue, sizeof(sigSehPrologue))) {
+    else if (timeStamp == 0x4129209B) {
         g_offsets = OFFSETS_1_02_EXP;
     }
+    else if (timeStamp == 0x60985B0A) {
+        g_offsets = OFFSETS_1_01_1_B3;
+    }
+    else if (timeStamp == 0x625AC486) {
+        g_offsets = OFFSETS_1_01_1_B3_DEBUG;
+    }
+    // Fallback for repacked builds whose TimeDateStamp differs from the stock one.
+    else if (CheckBytesAtRVA(OFFSETS_1_01_1_B3.scriptAddEnergy, sigB3, sizeof(sigB3))) {
+        g_offsets = OFFSETS_1_01_1_B3;
+    }
+    else if (CheckBytesAtRVA(OFFSETS_1_01_1_B3_DEBUG.scriptAddEnergy, sigB3D, sizeof(sigB3D))) {
+        g_offsets = OFFSETS_1_01_1_B3_DEBUG;
+    }
+    else if (CheckBytesAtRVA(OFFSETS_1_02_EXP.scriptAddEnergy, sig102, sizeof(sig102))) {
+        g_offsets = OFFSETS_1_02_EXP;
+    }
+    else if (CheckBytesAtRVA(OFFSETS_RETAIL_1_00.scriptAddEnergy, sig100, sizeof(sig100))) {
+        g_offsets = OFFSETS_RETAIL_1_00;
+    }
+    else if (CheckBytesAtRVA(OFFSETS_STEAM_1_01.scriptAddEnergy, sig101, sizeof(sig101))) {
+        g_offsets = OFFSETS_STEAM_1_01;
+    }
     else {
-        // 4. 1.01.1-b3 (Non-Debug vs Debug) using SEH prologue + PackCoords prologue
-        const BYTE sigStdPrologue[] = { 0x55, 0x8B, 0xEC, 0x51, 0x89, 0x4D, 0xFC };
-
-        bool isB3NonDebug = CheckBytesAtRVA(OFFSETS_1_01_1_B3.scriptAddEnergy, sigSehPrologue, sizeof(sigSehPrologue)) &&
-            CheckBytesAtRVA(OFFSETS_1_01_1_B3.packCoords, sigStdPrologue, sizeof(sigStdPrologue));
-
-        bool isB3Debug = CheckBytesAtRVA(OFFSETS_1_01_1_B3_DEBUG.scriptAddEnergy, sigSehPrologue, sizeof(sigSehPrologue)) &&
-            CheckBytesAtRVA(OFFSETS_1_01_1_B3_DEBUG.packCoords, sigStdPrologue, sizeof(sigStdPrologue));
-
-        if (isB3NonDebug && !isB3Debug) {
-            g_offsets = OFFSETS_1_01_1_B3;
-        }
-        else if (isB3Debug && !isB3NonDebug) {
-            g_offsets = OFFSETS_1_01_1_B3_DEBUG;
-        }
-        else {
-            g_offsets = OFFSETS_STEAM_1_01;
-        }
+        g_offsets = OFFSETS_STEAM_1_01;
     }
 
     LogMsg("[VERSION] Detected Startopia build: %s (TimeStamp=0x%08X, AddEnergy=0x%08X, PlayerPtr=0x%08X)\n",
@@ -477,6 +581,7 @@ void LoadOrCreateIniConfig()
 
     g_menuVisible = g_config.showMenuOnStart;
 
+    LoadMiscOptionsFromIni();
     LoadAutoMaintainFromIni();
 }
 
@@ -968,6 +1073,62 @@ void SaveAutoMaintainToIni()
     LogMsg("[INI] Saved %d auto-maintain rule(s) to %s\n", saved, g_iniPath);
 }
 
+// ==============================================================================
+// Save / load the Misc tab check boxes
+// The Save button in the Misc tab writes the box states to the plugin INI.
+// The DLL loads them again at the next game start. The plant growth hook needs
+// the game running, so the load only sets the flags and the game timer turns the
+// hook on.
+// ==============================================================================
+static bool g_pendingMiscApply = false;
+
+void LoadMiscOptionsFromIni()
+{
+    if (g_iniPath[0] == 0) return;
+
+    char buf[64]{};
+
+    GetPrivateProfileStringA("Misc", "ZeroSegmentCost", "false", buf, sizeof(buf), g_iniPath);
+    g_zeroSegmentCost = ParseIniBool(buf, false);
+    g_freeNewSegments = g_zeroSegmentCost;
+
+    GetPrivateProfileStringA("Misc", "FastPlantGrowth", "false", buf, sizeof(buf), g_iniPath);
+    g_fastPlantGrowth = ParseIniBool(buf, false);
+
+    GetPrivateProfileStringA("Misc", "PlantGrowthSpeed", "10", buf, sizeof(buf), g_iniPath);
+    g_plantGrowthMultiplier = ClampInt(atoi(buf), 1, 10);
+
+    GetPrivateProfileStringA("Misc", "DisableCrateRot", "false", buf, sizeof(buf), g_iniPath);
+    g_disableCrateRot = ParseIniBool(buf, false);
+
+    // The game timer does the memory writes and the hook install.
+    g_pendingMiscApply = true;
+
+    LogMsg("[INI] Loaded Misc options: zero-cost segments=%d, faster plants=%d (x%d), no crate rot=%d\n",
+        g_zeroSegmentCost ? 1 : 0, g_fastPlantGrowth ? 1 : 0,
+        g_plantGrowthMultiplier, g_disableCrateRot ? 1 : 0);
+}
+
+void SaveMiscOptionsToIni()
+{
+    if (g_iniPath[0] == 0) {
+        LogMsg("[INI] No INI path, Misc options not saved.\n");
+        return;
+    }
+
+    char speedBuf[16]{};
+    sprintf_s(speedBuf, "%d", ClampInt(g_plantGrowthMultiplier, 1, 10));
+
+    WritePrivateProfileStringA("Misc", "ZeroSegmentCost", g_zeroSegmentCost ? "true" : "false", g_iniPath);
+    WritePrivateProfileStringA("Misc", "FastPlantGrowth", g_fastPlantGrowth ? "true" : "false", g_iniPath);
+    WritePrivateProfileStringA("Misc", "PlantGrowthSpeed", speedBuf, g_iniPath);
+    WritePrivateProfileStringA("Misc", "DisableCrateRot", g_disableCrateRot ? "true" : "false", g_iniPath);
+
+    LogMsg("[INI] Saved Misc options to %s: zero-cost segments=%d, faster plants=%d (x%d), no crate rot=%d\n",
+        g_iniPath, g_zeroSegmentCost ? 1 : 0, g_fastPlantGrowth ? 1 : 0,
+        g_plantGrowthMultiplier, g_disableCrateRot ? 1 : 0);
+}
+
 // Fast non-VirtualQuery pointer sanity check (for hot-path SEH-guarded loops)
 // Startopia's pool allocator packs entities at arbitrary byte alignments (non-4-byte aligned),
 // so we check user-mode address bounds without requiring (v & 3) == 0.
@@ -1171,6 +1332,19 @@ bool IsPeepHired(BYTE* pEnt)
     return (*(BYTE*)(pEnt + 0xBC) & 0x04) != 0;
 }
 
+// Dead / dying Peep check. The game engine uses this exact test on all five builds:
+//   - body mood (`peep + 0x18A`, second of the nine mood floats at 0x186) below 1.0
+//   - action state byte (`peep + 0x29`) is ',' (0x2C, the dead pose state)
+// A dead Peep stays in the entity table as a corpse until a scuzzer removes it.
+// The census skips these Peeps so the shown counts and auto-maintain see the real total.
+bool IsPeepDead(BYTE* pEnt)
+{
+    if (!IsPlausibleUserPtr(pEnt)) return false;
+    if (*(char*)(pEnt + 0x29) == ',') return true;
+    float body = *(float*)(pEnt + PEEP_MOOD_OFFSET + 4);
+    return body < 1.0f;
+}
+
 // ==============================================================================
 // Locate a DROP TILE just OUTSIDE the Player's Active Cargo Bay (entClass == 8,
 // Room Type 10).
@@ -1189,8 +1363,8 @@ bool FindPlayerCargoBayDropTile(void* pPlayer, int slotIndex, unsigned int& outP
 
     __try {
         // Walk pPlayer's exact Cargo Bay room list from FUN_004dcad0(pPlayer, 8, 10):
-        // head handle is at *(USHORT*)((BYTE*)pPlayer + 10 * 10 + 0x1B0CF) = +0x1B133
-        USHORT curHandle = *(USHORT*)((BYTE*)pPlayer + 10 * 10 + 0x1B0CF);
+        // head handle is in the class-8 room bucket for Cargo Bay (type 10)
+        USHORT curHandle = *(USHORT*)((BYTE*)pPlayer + 10 * 10 + g_offsets.cargoBayBucketBase);
         int guard = 0;
         while (curHandle != 0 && curHandle < MAX_ENTITY_SLOTS && guard++ < 512) {
             BYTE* pEnt = (BYTE*)entitySlots[(size_t)curHandle * 2];
@@ -1274,6 +1448,8 @@ void RefreshLiveEntityCounts(void* pPlayer)
     USHORT myPlayerHandle = 0;
     memcpy(&myPlayerHandle, (BYTE*)pPlayer + 0x14, sizeof(USHORT));
     int peepOwnedCounts[24]{};
+    int deadOwnedCounts[24]{};
+    int totDeadOwned = 0;
     int hpSubCounts[45]{};
     int techSubCounts[165]{};
     int totCrates = 0;
@@ -1291,7 +1467,7 @@ void RefreshLiveEntityCounts(void* pPlayer)
         //    spawn finishes, so auto-maintain can trust it.
         for (int sp = 1; sp <= 23; sp++) {
             int owned = 0;
-            memcpy(&owned, (BYTE*)pPlayer + sp * 10 + 0x1AE1D + 2, sizeof(int));
+            memcpy(&owned, (BYTE*)pPlayer + sp * 10 + g_offsets.peepBucketBase + 2, sizeof(int));
             if (owned < 0 || owned > 10000) owned = 0;
             peepOwnedCounts[sp] = owned;
         }
@@ -1347,6 +1523,17 @@ void RefreshLiveEntityCounts(void* pPlayer)
                     // the spawn call gives every Peep the spawning player as owner.
                     bool isHired = IsPeepHired(pEnt);
 
+                    if (IsPeepDead(pEnt)) {
+                        // A corpse still belongs to the player until a scuzzer removes it,
+                        // so remember it and take it out of the engine owned count below.
+                        USHORT ownerHandle = 0;
+                        memcpy(&ownerHandle, pEnt + 0x16, sizeof(USHORT));
+                        if (myPlayerHandle != 0 && ownerHandle == myPlayerHandle) {
+                            deadOwnedCounts[sp]++;
+                        }
+                        continue; // do not count in the census or the Moods list
+                    }
+
                     if (moodPeepCount < MOOD_PEEP_LIST_MAX) {
                         MoodPeepEntry& me = moodPeeps[moodPeepCount++];
                         me.ptr = (DWORD)pEnt;
@@ -1363,6 +1550,17 @@ void RefreshLiveEntityCounts(void* pPlayer)
                         totVis++;
                     }
                 }
+            }
+        }
+
+        // Remove dead Peeps from the engine owned count. The engine decrements that
+        // count only when the corpse is removed, so otherwise auto-maintain sees a
+        // full station while the floor is still covered with corpses.
+        for (int sp = 1; sp <= 23; sp++) {
+            if (deadOwnedCounts[sp] > 0) {
+                totDeadOwned += deadOwnedCounts[sp];
+                peepOwnedCounts[sp] -= deadOwnedCounts[sp];
+                if (peepOwnedCounts[sp] < 0) peepOwnedCounts[sp] = 0;
             }
         }
 
@@ -1415,7 +1613,7 @@ void RefreshLiveEntityCounts(void* pPlayer)
         //    The 10-byte bucket is { USHORT headHandle, int count, DWORD flags }, so the count
         //    sits at bucket + 2 (`*(int*)(bucket + 2) += 1` in FUN_004d50f0, and FUN_004f3ee0
         //    sums `pPlayer + species * 10 + 0x1AE1D + 2` as "Normal_Peep_Count").
-        int cargoBayCount = *(int*)((BYTE*)pPlayer + 10 * 10 + 0x1B0CF + 2);
+        int cargoBayCount = *(int*)((BYTE*)pPlayer + 10 * 10 + g_offsets.cargoBayBucketBase + 2);
         foundCargoBay = (cargoBayCount > 0 && cargoBayCount < 100);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1450,8 +1648,8 @@ void RefreshLiveEntityCounts(void* pPlayer)
         for (int sp = 5; sp <= 22; sp++) ownedSum += peepOwnedCounts[sp];
         int bucketTotal = 0;
         for (int cid = 1; cid <= 17; cid++) bucketTotal += crateBucketCounts[cid];
-        LogMsg("[CENSUS-DIAG] pPlayer=0x%p | Res=%d Vis=%d (EnginePeepCount=%d OwnedSum=%d) Crates=%d Class2=%d BucketTotal=%d MyCrates=%d CargoBay=%d\n",
-            pPlayer, totRes, totVis, enginePeepTotal, ownedSum, totCrates, class2Total,
+        LogMsg("[CENSUS-DIAG] pPlayer=0x%p | Res=%d Vis=%d (EnginePeepCount=%d OwnedSum=%d DeadOwned=%d) Crates=%d Class2=%d BucketTotal=%d MyCrates=%d CargoBay=%d\n",
+            pPlayer, totRes, totVis, enginePeepTotal, ownedSum, totDeadOwned, totCrates, class2Total,
             bucketTotal, crateMyTotal, foundCargoBay ? 1 : 0);
     }
 
@@ -1474,7 +1672,8 @@ enum CommandType {
     CMD_REFRESH_CENSUS,
     CMD_HARVEST_ALL_TREES,
     CMD_SET_MOODS,
-    CMD_READ_MOODS
+    CMD_READ_MOODS,
+    CMD_REMOVE_DAMAGED_CRATES
 };
 
 struct ModCommand {
@@ -2108,10 +2307,12 @@ void ApplyZeroSegmentCost()
 
 // ==============================================================================
 // Freeze Crate Rot
-// CARGO_ROT_RATE is a live build changer float. It is the amount of rot that
-// every crate gets each CARGO_ROT_TIMER seconds. While the box is ticked we
-// keep that float at 0, so crates never rot. A mission load brings its own
-// build changer values, so we write 0 again on every game timer tick.
+// Every build has a rot apply function (1.01: FUN_004063e0, called with the
+// new rot amount). The mod hooks it and returns at once while the box is
+// ticked, so crates never rot. This is needed because 1.00, 1.01.1-b3 and
+// 1.01.1-b3_debug have no live CARGO_ROT_RATE value in the dump.
+// If a profile has no rot function address, the old fallback keeps the live
+// CARGO_ROT_RATE float at 0 instead (1.01 and 1.02 both have that value).
 // ==============================================================================
 void* FindLiveBuildFloat(const char* name)
 {
@@ -2134,8 +2335,52 @@ void* FindLiveBuildFloat(const char* name)
     return result;
 }
 
+// The rot apply function is called with the new rot amount. It decides if the
+// crate is damaged goods and then applies rot. Return early when the box is
+// ticked, so no crate ever rots. (1.01.1-b3 and 1.01.1-b3_debug have no
+// CARGO_ROT_RATE build changer, so this hook is the only way there.)
+// The game calls it as __thiscall (this, float); keep that register/stack shape.
+static void(__fastcall* g_pOriginalCrateRotCheck)(void*, void*, float) = nullptr;
+static bool g_crateRotHookTried = false;
+
+static void __fastcall HookedCrateRotCheck(void* self, void* unused, float amount)
+{
+    if (g_disableCrateRot) return;
+    if (g_pOriginalCrateRotCheck != nullptr) g_pOriginalCrateRotCheck(self, unused, amount);
+}
+
+static bool InstallCrateRotHook()
+{
+    if (g_pOriginalCrateRotCheck != nullptr) return true;
+    if (g_offsets.crateRotCheck == 0) return false;
+
+    if (MH_Initialize() != MH_OK && MH_Initialize() != MH_ERROR_ALREADY_INITIALIZED) {
+        LogMsg("[WARN] MinHook init failed for the crate rot hook.\n");
+        return false;
+    }
+
+    void* pTarget = (void*)(g_baseAddress + g_offsets.crateRotCheck);
+    if (MH_CreateHook(pTarget, &HookedCrateRotCheck, (LPVOID*)&g_pOriginalCrateRotCheck) == MH_OK &&
+        MH_EnableHook(pTarget) == MH_OK) {
+        LogMsg("[ROT] Hooked the rot apply function at 0x%p\n", pTarget);
+        return true;
+    }
+
+    LogMsg("[WARN] Failed to hook the rot apply function at 0x%p.\n", pTarget);
+    g_pOriginalCrateRotCheck = nullptr;
+    return false;
+}
+
 void ApplyCrateRotFreeze()
 {
+    if (g_offsets.crateRotCheck != 0) {
+        if (!g_crateRotHookTried) {
+            g_crateRotHookTried = true;
+            InstallCrateRotHook();
+        }
+        return;
+    }
+
     if (!g_disableCrateRot && g_savedCrateRotRate < 0.0f) return;
 
     float* pRate = (float*)FindLiveBuildFloat("CARGO_ROT_RATE");
@@ -2205,8 +2450,10 @@ void ApplyEnergyFreeze()
 // ==============================================================================
 // Faster Plant Growth (Biodeck Trees)
 // The engine grows a tree in FUN_0044cd10. About every 4 ticks it adds a small
-// step to the growth value at tree + 0x7E and clamps it to the maximum at
-// tree + 0x7A. The scale at tree + 0x82 follows that value.
+// step to the growth value and clamps it to the maximum. The offsets differ by
+// build: 1.00, 1.01 and 1.02 use growth 0x7E / max 0x7A; 1.01.1-b3 (both
+// variants) uses growth 0x82 / max 0x7E. treeGrowthOffset in the profile
+// carries the growth offset and the maximum is always 4 bytes below it.
 // TREE_FIRST_GROW_RATE (DAT_007de5a0) is only registered by Tree.cpp and is not
 // read in this path, so writing it does nothing. Instead we hook the tree update
 // and make the growth step 10 times bigger.
@@ -2228,6 +2475,17 @@ void* FindBuildFloatByName(const char* name)
 // as a second source, so a plant is found even when the entity table walk
 // misses it. The game calls the tree update for each planted tree.
 static const int SEEN_PLANT_CAP = 2048;
+// Tree object layout: growth float, then the maximum 4 bytes below it.
+// 1.00/1.01/1.02: growth 0x7E, max 0x7A. 1.01.1-b3: growth 0x82, max 0x7E.
+static int TreeGrowthOffset()
+{
+    return (g_offsets.treeGrowthOffset != 0) ? (int)g_offsets.treeGrowthOffset : 0x7E;
+}
+static int TreeMaxGrowthOffset()
+{
+    return TreeGrowthOffset() - 4;
+}
+
 static void* g_seenPlants[SEEN_PLANT_CAP]{};
 static int g_seenPlantCount = 0;
 static int g_seenPlantNext = 0;
@@ -2246,11 +2504,14 @@ void __fastcall HookedTreeUpdate(int* pTree)
 
     RememberPlant(pTree);
 
+    int growthOff = TreeGrowthOffset();
+    int maxOff = TreeMaxGrowthOffset();
+
     float before = 0.0f;
     bool boost = g_fastPlantGrowth && pTree != nullptr;
     if (boost) {
         __try {
-            before = *(float*)((BYTE*)pTree + 0x7E);
+            before = *(float*)((BYTE*)pTree + growthOff);
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {
             boost = false;
@@ -2262,14 +2523,14 @@ void __fastcall HookedTreeUpdate(int* pTree)
     if (!boost) return;
 
     __try {
-        float after = *(float*)((BYTE*)pTree + 0x7E);
-        float maxGrowth = *(float*)((BYTE*)pTree + 0x7A);
+        float after = *(float*)((BYTE*)pTree + growthOff);
+        float maxGrowth = *(float*)((BYTE*)pTree + maxOff);
         float step = after - before;
         if (step > 0.0f) {
             float mult = (float)ClampInt(g_plantGrowthMultiplier, 1, 10);
             float grown = before + step * mult;
             if (maxGrowth > 0.0f && grown > maxGrowth) grown = maxGrowth;
-            *(float*)((BYTE*)pTree + 0x7E) = grown;
+            *(float*)((BYTE*)pTree + growthOff) = grown;
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -2290,6 +2551,21 @@ bool InstallTreeGrowthHook()
     }
 
     void* pTarget = (void*)(g_baseAddress + g_offsets.treeUpdate);
+    // Never hook the middle of a function: only accept a normal prologue.
+    bool looksLikeFunction = false;
+    __try {
+        const BYTE* p = (const BYTE*)pTarget;
+        looksLikeFunction = (p[0] == 0x55 && p[1] == 0x8B && p[2] == 0xEC) ||
+            (p[0] == 0x6A && p[1] == 0xFF && p[2] == 0x68) ||
+            (p[0] == 0x53 && p[1] == 0x8B);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        looksLikeFunction = false;
+    }
+    if (!looksLikeFunction) {
+        LogMsg("[PLANTS] Target 0x%p is not a function start; hook skipped.\n", pTarget);
+        return false;
+    }
     if (MH_CreateHook(pTarget, &HookedTreeUpdate, (LPVOID*)&g_pOriginalTreeUpdate) == MH_OK &&
         MH_EnableHook(pTarget) == MH_OK) {
         LogMsg("[PLANTS] Hooked tree growth update at 0x%p\n", pTarget);
@@ -2405,7 +2681,7 @@ void HarvestAllBiodeckTrees(void* pPlayer)
             if (GetEntityClassId(pEnt) != 4) continue;       // 4 = biodeck plant / tree
             if (*(signed char*)(pEnt + 0x3F) != 2) continue; // Biodeck (deck 2) only
 
-            float maxGrowth = *(float*)(pEnt + 0x7A);
+            float maxGrowth = *(float*)(pEnt + TreeMaxGrowthOffset());
             if (!(maxGrowth > 0.0f) || maxGrowth > 100000.0f) { skipped++; continue; }
 
             // Do NOT filter by plant type. FUN_0041c900 reads the drop table
@@ -2441,7 +2717,7 @@ void HarvestAllBiodeckTrees(void* pPlayer)
             // so it is a plant even if the class getter cannot be read.
             if (*(signed char*)(pEnt + 0x3F) != 2) continue;
 
-            float maxGrowth = *(float*)(pEnt + 0x7A);
+            float maxGrowth = *(float*)(pEnt + TreeMaxGrowthOffset());
             if (!(maxGrowth > 0.0f) || maxGrowth > 100000.0f) continue;
 
             int sub = GetEntitySubTypeId(pEnt, 4);
@@ -2516,25 +2792,24 @@ void ProcessHarvestQueue()
 
             int sub = GetEntitySubTypeId(pEnt, 4);
 
-            float maxGrowth = *(float*)(pEnt + 0x7A);
+            float maxGrowth = *(float*)(pEnt + TreeMaxGrowthOffset());
             if (!(maxGrowth > 0.0f) || maxGrowth > 100000.0f) continue;
 
             if (g_harvestLogged < 12) {
                 g_harvestLogged++;
-                // Yield table: 16 bytes per plant type at 0x007C28F0 (1.01 only):
-                // { idA, idB, countA, countB }. FUN_0041c900 spawns countA crates
-                // of idA and countB crates of idB (startopia_part_01.txt ~line 35235).
-                // The display read is capped to 64 rows. The engine picks the row.
-                const int species76 = *(int*)(pEnt + 0x76);
-                if (sub >= 0 && sub < 64) {
-                    const int* y = (const int*)(g_baseAddress + 0x003C28F0 + (size_t)sub * 16);
+                // Yield table: 16 bytes per plant type, per build (GameOffsets.yieldTable):
+                // { idA, idB, countA, countB }. The plant harvest function spawns countA crates
+                // of idA and countB crates of idB. The display read is capped to 64 rows.
+                const int species76 = *(int*)(pEnt + (TreeGrowthOffset() - 8));
+                if (sub >= 0 && sub < 64 && g_offsets.yieldTable != 0) {
+                    const int* y = (const int*)(g_baseAddress + g_offsets.yieldTable + (size_t)sub * 16);
                     LogMsg("[HARVEST] plant sub=%d species76=%d growth=%.2f max=%.2f deck=%d -> drop id %d x%d, id %d x%d\n",
-                        sub, species76, *(float*)(pEnt + 0x7E), maxGrowth, (int)*(signed char*)(pEnt + 0x3F),
+                        sub, species76, *(float*)(pEnt + TreeGrowthOffset()), maxGrowth, (int)*(signed char*)(pEnt + 0x3F),
                         y[0], y[2], y[1], y[3]);
                 }
                 else {
                     LogMsg("[HARVEST] plant sub=%d species76=%d growth=%.2f max=%.2f deck=%d\n",
-                        sub, species76, *(float*)(pEnt + 0x7E), maxGrowth, (int)*(signed char*)(pEnt + 0x3F));
+                        sub, species76, *(float*)(pEnt + TreeGrowthOffset()), maxGrowth, (int)*(signed char*)(pEnt + 0x3F));
                 }
             }
 
@@ -2567,6 +2842,135 @@ void ProcessHarvestQueue()
         LogMsg("[HARVEST] Done. Harvested %d plant(s), failed %d, not harvestable %d. Live crates %d -> %d.\n",
             g_harvestDone, g_harvestFailed, g_harvestNotHarvestable,
             g_harvestCratesBefore, cratesAfter);
+    }
+}
+
+// ==============================================================================
+// Remove All Damaged Goods Crates
+// Damaged Goods is cargo id 17: the cargo table row "Damaged Goods Crate" is
+// built with id 0x11 (startopia_part_01.txt ~line 17878). The crate keeps that
+// id at crate + 0x77 (FUN_004061b0 and FUN_004063e0 both read it there).
+// FUN_004063b0 is the engine's own "this crate is gone" path: it makes the puff
+// effect on the crate tile with FUN_0040e030(0x13, deck, position, 0), then calls
+// FUN_004b2570. FUN_004b2570 is the generic entity destroy (it calls the entity
+// destructor and frees it, startopia_part_03.txt ~line 27728). The engine uses
+// FUN_004063b0 on crates at startopia_part_04.txt ~line 27778.
+// The scan walks the whole entity table, so every deck and segment is covered,
+// and the owner handle is never checked.
+// ==============================================================================
+static std::vector<void*> g_crateRemovalQueue;
+static bool g_crateRemovalActive = false;
+static int  g_crateRemovalDone = 0;
+static int  g_crateRemovalFailed = 0;
+
+static const int CRATES_REMOVED_PER_TICK = 1;
+
+static int ReadCrateCargoId(BYTE* pEnt)
+{
+    DWORD idOff = (g_offsets.crateIdOffset != 0) ? g_offsets.crateIdOffset : 0x77;
+    int cargoId = *(int*)(pEnt + idOff);
+    if (cargoId >= 1 && cargoId <= 17) return cargoId;
+    return GetEntitySubTypeId(pEnt, 2);
+}
+
+void RemoveAllDamagedGoodsCrates(void* pPlayer)
+{
+    (void)pPlayer;
+
+    if (g_offsets.crateDestroy == 0) {
+        LogMsg("[DAMAGED] No crate destroy address for this game version.\n");
+        return;
+    }
+
+    DWORD tableVA = ResolveLiveEntityTableVA();
+    if (tableVA == 0) {
+        LogMsg("[DAMAGED] Entity table not found, nothing removed.\n");
+        return;
+    }
+
+    g_crateRemovalQueue.clear();
+    g_crateRemovalActive = false;
+    g_crateRemovalDone = 0;
+    g_crateRemovalFailed = 0;
+
+    DWORD* entitySlots = (DWORD*)tableVA;
+    int queued = 0;
+
+    __try {
+        for (int slot = 1; slot < MAX_ENTITY_SLOTS; slot++) {
+            BYTE* pEnt = (BYTE*)entitySlots[(size_t)slot * 2];
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x100)) continue; // stale table slot
+
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x18) != 0) continue; // destroyed or departing
+
+            if (GetEntityClassId(pEnt) != 2) continue; // 2 = crate / portable
+            if (ReadCrateCargoId(pEnt) != 17) continue; // 17 = Damaged Goods
+
+            g_crateRemovalQueue.push_back(pEnt);
+            queued++;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        LogMsg("[DAMAGED] Scan stopped early (exception). %d crate(s) queued.\n", queued);
+    }
+
+    if (queued == 0) {
+        LogMsg("[DAMAGED] No damaged goods crates on the station.\n");
+        return;
+    }
+
+    g_crateRemovalActive = true;
+    LogMsg("[DAMAGED] Queued %d damaged goods crate(s). One crate every 0.1 s.\n", queued);
+}
+
+// Called from the 0.1 s game timer. Removes one crate per tick, so a big pile
+// of damaged goods does not stun the game.
+void ProcessCrateRemovalQueue()
+{
+    if (!g_crateRemovalActive) return;
+
+    void* pPlayer = *(void**)(g_baseAddress + g_offsets.playerPtr);
+    if (pPlayer == nullptr) {
+        g_crateRemovalQueue.clear();
+        g_crateRemovalActive = false;
+        LogMsg("[DAMAGED] Stopped: no active map. Removed %d crate(s).\n", g_crateRemovalDone);
+        return;
+    }
+
+    typedef void(__fastcall* tDestroyCrate)(void* crate);
+    tDestroyCrate destroyCrate = (tDestroyCrate)(g_baseAddress + g_offsets.crateDestroy);
+
+    int batch = 0;
+    while (!g_crateRemovalQueue.empty() && batch < CRATES_REMOVED_PER_TICK) {
+        BYTE* pEnt = (BYTE*)g_crateRemovalQueue.back();
+        g_crateRemovalQueue.pop_back();
+        batch++;
+
+        __try {
+            // The crate may be gone since the scan. Check it again before use.
+            if (!IsPlausibleUserPtr(pEnt)) continue;
+            if (!IsReadableMemory(pEnt, 0x100)) continue;
+
+            BYTE stateFlags = *(BYTE*)(pEnt + 0x3E);
+            if ((stateFlags & 0x18) != 0) continue;
+
+            if (GetEntityClassId(pEnt) != 2) continue;
+            if (ReadCrateCargoId(pEnt) != 17) continue;
+
+            destroyCrate(pEnt);
+            g_crateRemovalDone++;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_crateRemovalFailed++;
+        }
+    }
+
+    if (g_crateRemovalQueue.empty()) {
+        g_crateRemovalActive = false;
+        LogMsg("[DAMAGED] Done. Removed %d crate(s), failed %d.\n",
+            g_crateRemovalDone, g_crateRemovalFailed);
     }
 }
 
@@ -2709,6 +3113,12 @@ static int ExecuteReadMoods(int targetKind, DWORD targetPeep, int outValues[PEEP
 // ==============================================================================
 void ProcessCommandQueueOnMainThread()
 {
+    if (g_pendingMiscApply) {
+        g_pendingMiscApply = false;
+        // A saved plant growth setting needs the game code, so hook it here and not at load.
+        if (g_fastPlantGrowth) SetFastPlantGrowth(true);
+    }
+
     ApplyZeroSegmentCost();
     ApplyCrateRotFreeze();
     ApplyEnergyFreeze();
@@ -2729,6 +3139,9 @@ void ProcessCommandQueueOnMainThread()
 
     // Harvest runs a few plants per timer tick, not the whole deck at once.
     ProcessHarvestQueue();
+
+    // Damaged goods removal works off one crate per timer tick.
+    ProcessCrateRemovalQueue();
 
     // "Keep applied": rewrite the chosen moods at a slow pace, because the
     // game's own mood simulation changes them all the time. The pass itself is
@@ -2785,6 +3198,9 @@ void ProcessCommandQueueOnMainThread()
         case CMD_HARVEST_ALL_TREES:
             HarvestAllBiodeckTrees(pPlayer);
             break;
+        case CMD_REMOVE_DAMAGED_CRATES:
+            RemoveAllDamagedGoodsCrates(pPlayer);
+            break;
         case CMD_SET_MOODS: {
             int applied = ExecuteSetMoods((int)cmd.id, (DWORD)cmd.extraData, cmd.moodValues, false);
             LogMsg("[MOODS] Applied to %d Peep(s) (target=%d mind=%d body=%d soul=%d love=%d nour=%d sleep=%d fun=%d toilet=%d drunk=%d)\n",
@@ -2824,6 +3240,16 @@ HWND FindStartopiaMainWindow()
 {
     DWORD currentPid = GetCurrentProcessId();
     HWND hwnd = nullptr;
+    // The game main window uses the class name "Startopia". Prefer it so a
+    // helper/debug window of the same process is never subclassed by mistake.
+    while ((hwnd = FindWindowExA(nullptr, hwnd, "Startopia", nullptr)) != nullptr) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == currentPid && hwnd != g_menuHwnd && IsWindowVisible(hwnd)) {
+            return hwnd;
+        }
+    }
+    hwnd = nullptr;
     while ((hwnd = FindWindowExA(nullptr, hwnd, nullptr, nullptr)) != nullptr) {
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
@@ -2916,6 +3342,8 @@ enum MenuControlIDs {
     IDC_BTN_CRATE_STEP_PLUS10,
     IDC_BTN_CRATE_CLEAR_MAINTAIN,
     IDC_LBL_CRATE_MAINTAIN_DISCLAIMER,
+    IDC_BTN_CRATE_REMOVE_DAMAGED,
+    IDC_LBL_CRATE_REMOVE_DAMAGED_NOTE,
 
     IDC_COMBO_BUILD_CAT = 4001,
     IDC_EDIT_BUILD_SEARCH,
@@ -2937,6 +3365,7 @@ enum MenuControlIDs {
     IDC_LBL_MISC_HARVEST_NOTE,
     IDC_CHK_MISC_CRATE_ROT,
     IDC_LBL_MISC_ROT_NOTE,
+    IDC_BTN_MISC_SAVE_INI,
 
     IDC_LBL_MOOD_INTRO = 7001,
     IDC_EDIT_MOOD_BASE = 7002,     // + 0..8 -> 7002..7010
@@ -3588,6 +4017,14 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             "Note: Crate auto-maintain is in active development and may yield undesirable results.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 412, 425, 32, hwnd, (HMENU)IDC_LBL_CRATE_MAINTAIN_DISCLAIMER, nullptr, nullptr);
 
+        // Damaged goods cleanup
+        CreateWindowA("BUTTON", "Remove all damaged goods crates", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            22, 448, 425, 28, hwnd, (HMENU)IDC_BTN_CRATE_REMOVE_DAMAGED, nullptr, nullptr);
+        CreateWindowA("STATIC",
+            "Finds every damaged goods crate on all decks and segments and removes it.\n"
+            "Ownership is ignored. One crate is removed every 0.1 s.",
+            WS_CHILD | WS_CLIPSIBLINGS, 22, 482, 425, 36, hwnd, (HMENU)IDC_LBL_CRATE_REMOVE_DAMAGED_NOTE, nullptr, nullptr);
+
         // --- TAB 3: Moods ---
         CreateWindowA("STATIC",
             "Peep moods (0 = empty, 10000 = full). The game changes moods by itself,\n"
@@ -3650,7 +4087,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         CreateWindowA("STATIC",
             "Same nine attributes and the same order as moods.txt:\n"
             "mind, body, soul, love, nourishment, sleep, fun, toilet, drunkness.\n"
-            "Drunkness 0 = sober. 1.01 / 1.01b only.",
+            "Drunkness 0 = sober. Works on all detected game builds.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 504, 423, 48, hwnd, (HMENU)IDC_LBL_MOOD_NOTE, nullptr, nullptr);
 
         // --- TAB 4: Build Changers ---
@@ -3714,7 +4151,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         CreateWindowA("STATIC",
             "Hooks the tree growth update (Tree.cpp) and makes each growth step\n"
             "10 times bigger, so growing trees on the biodeck reach full size\n"
-            "faster. Clear the box to put the normal growth back. 1.01 / 1.01b only.",
+            "faster. Clear the box to put the normal growth back. Works on all detected game builds.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 300, 424, 58, hwnd, (HMENU)IDC_LBL_MISC_PLANT_NOTE, nullptr, nullptr);
 
         CreateWindowA("BUTTON", "Harvest all trees on the biodeck", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
@@ -3722,7 +4159,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         CreateWindowA("STATIC",
             "Harvests every plant on the biodeck. The game drops each plant's\n"
             "resources as crates. It works through the plants one at a time, so\n"
-            "the game does not get flooded with crates. 1.01 / 1.01b only.",
+            "the game does not get flooded with crates. Works on all detected game builds.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 402, 424, 40, hwnd, (HMENU)IDC_LBL_MISC_HARVEST_NOTE, nullptr, nullptr);
 
         HWND hChkCrateRot = CreateWindowA("BUTTON", "Disable crate rot",
@@ -3730,9 +4167,12 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             22, 448, 424, 22, hwnd, (HMENU)IDC_CHK_MISC_CRATE_ROT, nullptr, nullptr);
         SendMessageA(hChkCrateRot, BM_SETCHECK, g_disableCrateRot ? BST_CHECKED : BST_UNCHECKED, 0);
         CreateWindowA("STATIC",
-            "Keeps the build changer CARGO_ROT_RATE at 0, so crates never rot.\n"
-            "Clear the box to put the original rate back. 1.01 / 1.01b only.",
+            "Stops crate rot by hooking the game's rot function, so crates\n"
+            "never go rotten. Works on all detected game builds.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 472, 424, 34, hwnd, (HMENU)IDC_LBL_MISC_ROT_NOTE, nullptr, nullptr);
+
+        CreateWindowA("BUTTON", "Save Misc options to INI", WS_CHILD | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+            22, 512, 424, 26, hwnd, (HMENU)IDC_BTN_MISC_SAVE_INI, nullptr, nullptr);
 
         // --- TAB 6: Help/About ---
         char helpBuf[768];
@@ -3741,11 +4181,11 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             "Build Date: 12/09/2026 | Game: %s\n"
             "Powered by Dear ImGui & MinHook\n"
             "Dedicated to Chris Nelson.\n\n"
-            "• [%s] : Show / Hide this Menu Overlay\n"
-            "• Edit plugins\\StartopiaCheeseburger.ini to toggle ImGui, Console, or Hotkey\n"
-            "• Deck 0 = Sub Deck | Deck 1 = Leisure | Deck 2 = Bio\n"
-            "• Crates drop on your chosen Tile X / Tile Y / Deck.\n"
-            "• Auto-Maintain: Still in active development; may yield undesirable results.\n",
+            "- [%s] : Show / Hide this Menu Overlay\n"
+            "- Edit plugins\\StartopiaCheeseburger.ini to toggle ImGui, Console, or Hotkey\n"
+            "- Deck 0 = Sub Deck | Deck 1 = Leisure | Deck 2 = Bio\n"
+            "- Crates drop on your chosen Tile X / Tile Y / Deck.\n"
+            "- Auto-Maintain: Still in active development; may yield undesirable results.\n",
             g_offsets.versionLabel,
             g_config.hotkeyName);
         CreateWindowA("STATIC", helpBuf, WS_CHILD | WS_CLIPSIBLINGS,
@@ -3862,6 +4302,9 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g_disableCrateRot = (SendMessageA(GetDlgItem(hwnd, IDC_CHK_MISC_CRATE_ROT), BM_GETCHECK, 0, 0) == BST_CHECKED);
             LogMsg("[ROT] Disable crate rot = %d\n", g_disableCrateRot ? 1 : 0);
             ApplyCrateRotFreeze();
+        }
+        else if (id == IDC_BTN_MISC_SAVE_INI && code == BN_CLICKED) {
+            SaveMiscOptionsToIni();
         }
         else if (id == IDC_BTN_MISC_HARVEST_ALL && code == BN_CLICKED) {
             EnqueueCommand({ CMD_HARVEST_ALL_TREES, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
@@ -4016,6 +4459,9 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         else if (id == IDC_BTN_CRATE_STEP_PLUS10 && code == BN_CLICKED) {
             ApplyClassicCrateMaintainStep(hwnd, 10, false, false);
         }
+        else if (id == IDC_BTN_CRATE_REMOVE_DAMAGED && code == BN_CLICKED) {
+            EnqueueCommand({ CMD_REMOVE_DAMAGED_CRATES, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
+        }
         else if (id == IDC_BTN_CRATE_CLEAR_MAINTAIN && code == BN_CLICKED) {
             {
                 std::lock_guard<std::mutex> lock(g_maintainMutex);
@@ -4123,10 +4569,13 @@ void CreateClassicMenuWindow(HMODULE hModule)
     wc.lpszClassName = "StartopiaStandaloneCheatMenu";
     RegisterClassA(&wc);
 
+    char windowTitle[160]{};
+    sprintf_s(windowTitle, "Startopia Cheeseburger Menu - %s", g_offsets.versionLabel);
+
     g_menuHwnd = CreateWindowExA(
         (g_alwaysOnTop ? WS_EX_TOPMOST : 0) | WS_EX_TOOLWINDOW,
         "StartopiaStandaloneCheatMenu",
-        "Startopia Cheeseburger Menu",
+        windowTitle,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         35, 35, 545, 620,
         nullptr, nullptr, hModule, nullptr
@@ -4707,6 +5156,17 @@ void RenderImGuiMenuContents()
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.30f, 1.0f),
                 "Disclaimer: Crate auto-maintain is in active development and may produce undesirable results.");
 
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.65f, 1.0f, 0.70f, 1.0f),
+                "Damaged Goods Cleanup:");
+            if (ImGui::Button("Remove all damaged goods crates", ImVec2(510, 28))) {
+                EnqueueCommand({ CMD_REMOVE_DAMAGED_CRATES, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0 });
+            }
+            ImGui::TextWrapped("Finds every damaged goods crate on all decks and segments and removes it. "
+                "Ownership is ignored. One crate is removed every 0.1 s.");
+
             ImGui::EndTabItem();
         }
 
@@ -4939,7 +5399,7 @@ void RenderImGuiMenuContents()
                 "may make a large station slow. Drunkness at 0 is sober. "
                 "The mood list uses the same nine attributes and the same order as moods.txt: "
                 "mind, body, soul, love, nourishment, sleep, fun, toilet, drunkness. "
-                "1.01 / 1.01b only.");
+                "Works on all detected game builds.");
 
             ImGui::EndTabItem();
         }
@@ -4992,7 +5452,7 @@ void RenderImGuiMenuContents()
                 "Hooks the tree growth update (Tree.cpp) and makes each growth step faster, "
                 "so growing trees on the biodeck reach full size sooner. Set the speed to 1 for "
                 "normal growth, or up to 10 for the fastest. Clear the box to turn the hook off. "
-                "1.01 / 1.01b only.");
+                "Works on all detected game builds.");
 
             ImGui::Spacing();
             ImGui::Separator();
@@ -5004,7 +5464,7 @@ void RenderImGuiMenuContents()
             ImGui::TextWrapped(
                 "Harvests every plant on the biodeck. The game drops each plant's resources as "
                 "crates. It works through the plants one at a time, so the game does not get "
-                "flooded with crates. 1.01 / 1.01b only.");
+                "flooded with crates. Works on all detected game builds.");
 
             ImGui::Spacing();
             ImGui::Separator();
@@ -5015,8 +5475,19 @@ void RenderImGuiMenuContents()
                 ApplyCrateRotFreeze();
             }
             ImGui::TextWrapped(
-                "Keeps the build changer CARGO_ROT_RATE at 0, so crates never rot. "
-                "Clear the box to put the original rate back. 1.01 / 1.01b only.");
+                "Stops crate rot by hooking the game's rot function, so crates never "
+                "go rotten. Works on all detected game builds.");
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            if (ImGui::Button("Save Misc options to INI", ImVec2(510, 26))) {
+                SaveMiscOptionsToIni();
+            }
+            ImGui::TextWrapped(
+                "Writes the Misc tab boxes and the plant growth speed to the plugin INI. "
+                "The mod loads them at the next game start.");
 
             ImGui::EndTabItem();
         }

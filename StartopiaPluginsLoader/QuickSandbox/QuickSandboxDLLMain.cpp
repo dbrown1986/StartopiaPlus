@@ -11,19 +11,136 @@
 #include "MinHook.h"
 
 // ==============================================================================
-// Startopia v1.01 (0x3B727110) Engine Addresses
+// Per-Build Engine Addresses (Startopia 1.00, 1.01, 1.01.1-b3, 1.01.1-b3_debug, 1.02)
 // ==============================================================================
-static constexpr uintptr_t ADDR_MENU_ENTER_INIT = 0x00585300; // void __fastcall FUN_00585300(void* pMenu)
-static constexpr uintptr_t ADDR_MENU_DISPATCH = 0x005862A0; // void __fastcall FUN_005862a0(void* pMenu)
-static constexpr uintptr_t ADDR_INIT_MISSION = 0x004BC160; // void __thiscall FUN_004bc160(void* this, short id, int flag)
-static constexpr uintptr_t ADDR_ENGINE_NEW = 0x006C0C10; // void* __fastcall FUN_006c0c10(size_t size)
-static constexpr uintptr_t ADDR_ENGINE_FREE = 0x006C0FA0; // void* __fastcall FUN_006c0fa0(void* ptr)
-static constexpr uintptr_t ADDR_PROFILE_CTOR = 0x00513A60; // void* __thiscall FUN_00513a60(void* this, const char* name)
-static constexpr uintptr_t ADDR_PROFILE_SAVE = 0x00513FB0; // void __fastcall FUN_00513fb0(void* pProfile)
+// Every value below was read from the build's own Ghidra dump and then confirmed
+// against the bytes of the build's exe (tools/verify_quicksandbox_addresses.py).
+// The base behaviour is identical on every build: at the main menu (after the
+// apology screen) load a profile, set the sandbox mission, clear the frontend
+// flag and let the menu state machine switch into the station.
+struct GameOffsets {
+    const char* versionLabel;
+    uint32_t timestamp;
+    uint32_t sizeOfImage;
 
-static constexpr uintptr_t ADDR_STARTUP_FLAGS = 0x0078AD50; // uint32_t DAT_0078ad50
-static constexpr uintptr_t ADDR_ACTIVE_PROFILE = 0x009BE2C0; // void* DAT_009be2c0
-static constexpr uintptr_t ADDR_MISSION_STRUCT = 0x008EF250; // DAT_008ef250
+    uintptr_t menuEnterInit;    // void __fastcall (void* pMenu): main menu init after apology
+    uintptr_t menuDispatch;     // void __fastcall (void* pMenu): menu state machine (case 0xb/0xc)
+    uintptr_t initMission;      // void __thiscall (void* pStruct, short id, int flag); 0 = build has none
+    uintptr_t missionIdGlobal;  // int mission id read by the mission start path (1.00); 0 = unused
+    uintptr_t missionStruct;    // live mission descriptor; 0 = unused
+    uintptr_t engineNew;        // void* __fastcall (uint size)
+    uintptr_t engineFree;       // void __cdecl (void* ptr)
+    uintptr_t profileCtor;      // void* __thiscall (void* pMem, const char* name)
+    uintptr_t profileSave;      // void __fastcall (void* pProfile)
+    uint32_t  profileSize;      // bytes to allocate for a profile (0x186 on 1.00, 0x18A elsewhere)
+    uintptr_t startupFlags;     // global flag word; bit 1 (0x2) is the frontend/sandbox flag
+    uintptr_t activeProfile;    // global profile pointer
+
+    // Fallback for repacked exes whose PE TimeDateStamp differs from the stock
+    // one: 16 bytes inside menuEnterInit, relative to the function start.
+    uint32_t sigOffset;
+    uint8_t  sig[16];
+};
+
+// Retail 1.00 (TimeDateStamp 0x3B1043EA, SizeOfImage 0x008C3A34)
+// Menu: FUN_0057C0E0 / FUN_0057D070. Mission start uses DAT_007ff4ec (set by the
+// menu case 0xb/0xc and consumed by FUN_004b98c0), so there is no init helper.
+static const GameOffsets OFFSETS_RETAIL_1_00 = {
+    "Retail 1.00",
+    0x3B1043EA, 0x008C3A34,
+    0x0057C0E0,     // menuEnterInit  FUN_0057c0e0
+    0x0057D070,     // menuDispatch   FUN_0057d070
+    0x00000000,     // initMission    none (1.00 uses the mission id global)
+    0x007FF4EC,     // missionIdGlobal DAT_007ff4ec
+    0x00000000,     // missionStruct  none
+    0x006B5050,     // engineNew      FUN_006b5050
+    0x006B53E0,     // engineFree     FUN_006b53e0
+    0x0050B7A0,     // profileCtor    FUN_0050b7a0
+    0x0050BCD0,     // profileSave    FUN_0050bcd0
+    0x00000186,     // profileSize    (1.00 profile object is 0x186 bytes)
+    0x0077EA20,     // startupFlags   _DAT_0077ea20
+    0x009B11F0,     // activeProfile  DAT_009b11f0
+    0x68, { 0xFF, 0x50, 0x58, 0xA1, 0x70, 0xC2, 0x9F, 0x00, 0x3B, 0xC3, 0x74, 0x0E, 0x89, 0x58, 0x24, 0x8B },
+};
+
+// 1.01 / 1.01b (Retail/Steam/GOG) (TimeDateStamp 0x3B727110, SizeOfImage 0x008CD000)
+static const GameOffsets OFFSETS_STEAM_1_01 = {
+    "1.01 / 1.01b (Retail/Steam/GOG)",
+    0x3B727110, 0x008CD000,
+    0x00585300,     // menuEnterInit  FUN_00585300
+    0x005862A0,     // menuDispatch   FUN_005862a0
+    0x004BC160,     // initMission    FUN_004bc160
+    0x00000000,     // missionIdGlobal unused
+    0x008EF250,     // missionStruct  DAT_008ef250
+    0x006C0C10,     // engineNew      FUN_006c0c10
+    0x006C0FA0,     // engineFree     FUN_006c0fa0
+    0x00513A60,     // profileCtor    FUN_00513a60
+    0x00513FB0,     // profileSave    FUN_00513fb0
+    0x0000018A,     // profileSize
+    0x0078AD50,     // startupFlags   _DAT_0078ad50
+    0x009BE2C0,     // activeProfile  DAT_009be2c0
+    0x68, { 0xFF, 0x50, 0x58, 0xA1, 0x80, 0x95, 0xA0, 0x00, 0x3B, 0xC3, 0x74, 0x0E, 0x89, 0x58, 0x24, 0x8B },
+};
+
+// 1.01.1-b3 (TimeDateStamp 0x60985B0A, SizeOfImage 0x00857000)
+static const GameOffsets OFFSETS_1_01_1_B3 = {
+    "1.01.1-b3",
+    0x60985B0A, 0x00857000,
+    0x005B5590,     // menuEnterInit  FUN_005b5590
+    0x005B5720,     // menuDispatch   FUN_005b5720
+    0x005EA5E0,     // initMission    FUN_005ea5e0
+    0x00000000,     // missionIdGlobal unused
+    0x00B7F5E8,     // missionStruct  DAT_00b7f5e8
+    0x0055EEC0,     // engineNew      FUN_0055eec0
+    0x006429F0,     // engineFree     FUN_006429f0
+    0x006B45C0,     // profileCtor    FUN_006b45c0
+    0x006B4E20,     // profileSave    FUN_006b4e20
+    0x0000018A,     // profileSize
+    0x0081487C,     // startupFlags   DAT_0081487c
+    0x00C0457C,     // activeProfile  DAT_00c0457c
+    0x6C, { 0xFF, 0x50, 0x58, 0xA1, 0x4C, 0x1F, 0xA8, 0x00, 0x85, 0xC0, 0x74, 0x12, 0xC7, 0x40, 0x24, 0x00 },
+};
+
+// 1.01.1-b3_debug (TimeDateStamp 0x625AC486, SizeOfImage 0x00866000)
+static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
+    "1.01.1-b3_debug",
+    0x625AC486, 0x00866000,
+    0x005B9070,     // menuEnterInit  FUN_005b9070
+    0x005B9200,     // menuDispatch   FUN_005b9200
+    0x005EEE30,     // initMission    FUN_005eee30
+    0x00000000,     // missionIdGlobal unused
+    0x00B8CB48,     // missionStruct  DAT_00b8cb48
+    0x005612A0,     // engineNew      FUN_005612a0
+    0x00647170,     // engineFree     FUN_00647170
+    0x006B94E0,     // profileCtor    FUN_006b94e0
+    0x006B9D40,     // profileSave    FUN_006b9d40
+    0x0000018A,     // profileSize
+    0x0082188C,     // startupFlags   DAT_0082188c
+    0x00C11ADC,     // activeProfile  DAT_00c11adc
+    0x6C, { 0xFF, 0x50, 0x58, 0xA1, 0x9C, 0xF4, 0xA8, 0x00, 0x85, 0xC0, 0x74, 0x12, 0xC7, 0x40, 0x24, 0x00 },
+};
+
+// 1.02 Experimental (TimeDateStamp 0x4129209B, SizeOfImage 0x0098F000)
+static const GameOffsets OFFSETS_1_02_EXP = {
+    "1.02 Experimental",
+    0x4129209B, 0x0098F000,
+    0x005B5E10,     // menuEnterInit  FUN_005b5e10
+    0x005B7140,     // menuDispatch   FUN_005b7140
+    0x004D9700,     // initMission    FUN_004d9700
+    0x00000000,     // missionIdGlobal unused
+    0x00A48328,     // missionStruct  DAT_00a48328
+    0x007A4F20,     // engineNew      FUN_007a4f20
+    0x007A50E0,     // engineFree     FUN_007a50e0
+    0x00542F40,     // profileCtor    FUN_00542f40
+    0x00543560,     // profileSave    FUN_00543560
+    0x0000018A,     // profileSize
+    0x00906FE8,     // startupFlags   DAT_00906fe8
+    0x00A8045C,     // activeProfile  DAT_00a8045c
+    0xBF, { 0x52, 0x58, 0x83, 0x3D, 0xB4, 0xB4, 0xAC, 0x00, 0x00, 0x74, 0x1D, 0xA1, 0xB4, 0xB4, 0xAC, 0x00 },
+};
+
+static GameOffsets g_offsets = OFFSETS_STEAM_1_01;
+static bool g_offsetsDetected = false;
 
 using tMenuEnterInit = void(__fastcall*)(void* pMenu);
 using tMenuDispatch = void(__fastcall*)(void* pMenu);
@@ -90,6 +207,71 @@ static void LogQuickSandbox(const char* fmt, ...)
 }
 
 // ==============================================================================
+// Runtime Version Detector
+// ==============================================================================
+static bool CheckBytesAt(uintptr_t va, const uint8_t* bytes, size_t count)
+{
+    __try {
+        return memcmp(reinterpret_cast<const void*>(va), bytes, count) == 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool DetectGameVersion()
+{
+    if (g_offsetsDetected) return true;
+
+    DWORD timeStamp = 0;
+    uint32_t sizeOfImage = 0;
+    __try {
+        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(GetModuleHandleA(nullptr));
+        auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const BYTE*>(dos) + dos->e_lfanew);
+        timeStamp = nt->FileHeader.TimeDateStamp;
+        sizeOfImage = nt->OptionalHeader.SizeOfImage;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        timeStamp = 0;
+        sizeOfImage = 0;
+    }
+
+    const GameOffsets* const table[] = {
+        &OFFSETS_STEAM_1_01,
+        &OFFSETS_RETAIL_1_00,
+        &OFFSETS_1_01_1_B3,
+        &OFFSETS_1_01_1_B3_DEBUG,
+        &OFFSETS_1_02_EXP,
+    };
+
+    for (const GameOffsets* o : table) {
+        if (timeStamp == o->timestamp) {
+            g_offsets = *o;
+            g_offsetsDetected = true;
+            LogQuickSandbox("[VERSION] Detected Startopia %s (TimeStamp=0x%08X, SizeOfImage=0x%08X)",
+                o->versionLabel, timeStamp, sizeOfImage);
+            return true;
+        }
+    }
+
+    // Repacked builds keep the code bytes but may change the PE TimeDateStamp.
+    for (const GameOffsets* o : table) {
+        if (o->menuEnterInit != 0 &&
+            CheckBytesAt(o->menuEnterInit + o->sigOffset, o->sig, sizeof(o->sig))) {
+            g_offsets = *o;
+            g_offsetsDetected = true;
+            LogQuickSandbox("[VERSION] Detected Startopia %s by code signature (TimeStamp=0x%08X)",
+                o->versionLabel, timeStamp);
+            return true;
+        }
+    }
+
+    LogQuickSandbox("[WARN] Unknown Startopia build (TimeStamp=0x%08X, SizeOfImage=0x%08X); QuickSandbox hooks skipped.",
+        timeStamp, sizeOfImage);
+    return false;
+}
+
+// ==============================================================================
 // Parse /sandbox or /sandbox:<id> from Process Command Line
 // ==============================================================================
 static bool ParseSandboxCommandLine(const char* cmd, short& outMissionId)
@@ -121,7 +303,7 @@ static bool ParseSandboxCommandLine(const char* cmd, short& outMissionId)
 }
 
 // ==============================================================================
-// Locate the First Profile in Profiles\<Name>\<Name>.stq
+// Locate the first profile in Profiles\<Name>\<Name>.stq
 // ==============================================================================
 static bool FindFirstProfileName(char* outName, size_t outSize)
 {
@@ -171,19 +353,20 @@ static bool FindFirstProfileName(char* outName, size_t outSize)
 }
 
 // ==============================================================================
-// Bind Profile #1 to DAT_009be2c0 Using Startopia's Native Profile Constructor
+// Bind Profile #1 to the active-profile global using Startopia's native profile constructor
 // ==============================================================================
 static bool EnsureFirstProfileLoaded()
 {
-    auto** ppActiveProfile = reinterpret_cast<void**>(ADDR_ACTIVE_PROFILE);
-    auto   EngineNew = reinterpret_cast<tEngineNew>(ADDR_ENGINE_NEW);
-    auto   EngineFree = reinterpret_cast<tEngineFree>(ADDR_ENGINE_FREE);
-    auto   ProfileCtor = reinterpret_cast<tProfileCtor>(ADDR_PROFILE_CTOR);
-    auto   ProfileSave = reinterpret_cast<tProfileSave>(ADDR_PROFILE_SAVE);
+    auto** ppActiveProfile = reinterpret_cast<void**>(g_offsets.activeProfile);
+    auto   EngineNew = reinterpret_cast<tEngineNew>(g_offsets.engineNew);
+    auto   EngineFree = reinterpret_cast<tEngineFree>(g_offsets.engineFree);
+    auto   ProfileCtor = reinterpret_cast<tProfileCtor>(g_offsets.profileCtor);
+    auto   ProfileSave = reinterpret_cast<tProfileSave>(g_offsets.profileSave);
 
     char firstProfile[64] = {};
     if (!FindFirstProfileName(firstProfile, sizeof(firstProfile))) {
-        LogQuickSandbox("[WARN] No profile found in Profiles\\; keeping existing DAT_009be2c0 = 0x%p.", *ppActiveProfile);
+        LogQuickSandbox("[WARN] No profile found in Profiles\\; keeping existing active profile (0x%08X) = 0x%p.",
+            (unsigned)g_offsets.activeProfile, *ppActiveProfile);
         return (*ppActiveProfile != nullptr);
     }
 
@@ -197,19 +380,21 @@ static bool EnsureFirstProfileLoaded()
         *ppActiveProfile = nullptr;
     }
 
-    void* pMem = EngineNew(0x18A);
+    void* pMem = EngineNew(g_offsets.profileSize);
     if (!pMem) {
-        LogQuickSandbox("[ERROR] FUN_006c0c10(0x18A) returned NULL.");
+        LogQuickSandbox("[ERROR] EngineNew(0x%X) returned NULL.", (unsigned)g_offsets.profileSize);
         return false;
     }
 
     *ppActiveProfile = ProfileCtor(pMem, firstProfile);
-    LogQuickSandbox("[OK] Loaded profile '%s' at DAT_009be2c0 = 0x%p", firstProfile, *ppActiveProfile);
+    LogQuickSandbox("[OK] Loaded profile '%s' at active profile (0x%08X) = 0x%p",
+        firstProfile, (unsigned)g_offsets.activeProfile, *ppActiveProfile);
     return (*ppActiveProfile != nullptr);
 }
 
 // ==============================================================================
-// Hook on FUN_00585300: Executes When Main Menu Enters After apology.tga Clears
+// Menu enter init hook (per-build address in g_offsets.menuEnterInit): runs when
+// the main menu is entered after apology.tga clears
 // ==============================================================================
 static void __fastcall hkMenuEnterInit(void* pMenu)
 {
@@ -218,27 +403,37 @@ static void __fastcall hkMenuEnterInit(void* pMenu)
 
     if (g_sandboxArgPresent && !g_hasLaunched && pMenu != nullptr) {
         g_hasLaunched = true;
-        LogQuickSandbox("[INFO] Main Menu initialized after apology.tga (pMenu = 0x%p). Launching Sandbox ID %d...",
-            pMenu, g_targetSandboxId);
+        LogQuickSandbox("[INFO] Main Menu initialized after apology.tga (pMenu = 0x%p). Launching Sandbox ID %d on %s...",
+            pMenu, g_targetSandboxId, g_offsets.versionLabel);
 
         EnsureFirstProfileLoaded();
 
-        // Initialize DAT_008ef250 with target Sandbox ID (98 / 0x62 by default)
-        auto InitMission = reinterpret_cast<tInitMission>(ADDR_INIT_MISSION);
-        InitMission(reinterpret_cast<void*>(ADDR_MISSION_STRUCT), g_targetSandboxId, 0);
+        if (g_offsets.initMission != 0 && g_offsets.missionStruct != 0) {
+            // Initialize the live mission descriptor with the target Sandbox ID
+            // (98 / 0x62 by default), matching the menu's case 0xb/0xc.
+            auto InitMission = reinterpret_cast<tInitMission>(g_offsets.initMission);
+            InitMission(reinterpret_cast<void*>(g_offsets.missionStruct), g_targetSandboxId, 0);
+        }
+        else if (g_offsets.missionIdGlobal != 0) {
+            // 1.00 has no mission descriptor helper at menu time: the menu stores
+            // the id (case 0xb/0xc) and the mission start path reads it later.
+            *reinterpret_cast<int*>(g_offsets.missionIdGlobal) = g_targetSandboxId;
+        }
 
-        // Clear bit 0x2 on DAT_0078ad50 (matching case 0xb) so frontend closes cleanly into station gameplay
-        auto* pStartupFlags = reinterpret_cast<uint32_t*>(ADDR_STARTUP_FLAGS);
+        // Clear bit 0x2 on the startup flags (matching case 0xb) so the frontend
+        // closes cleanly into station gameplay.
+        auto* pStartupFlags = reinterpret_cast<uint32_t*>(g_offsets.startupFlags);
         *pStartupFlags &= ~0x2u;
 
-        // Queue action 1 on pMenu and invoke FUN_005862a0(pMenu) to tear down menu screens and start station
+        // Queue action 1 on pMenu and invoke the menu state machine to tear down
+        // the menu screens and start the station.
         *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(pMenu) + 0x18) = 1;
         *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(pMenu) + 0x19) = 1;
 
-        auto MenuDispatch = reinterpret_cast<tMenuDispatch>(ADDR_MENU_DISPATCH);
+        auto MenuDispatch = reinterpret_cast<tMenuDispatch>(g_offsets.menuDispatch);
         MenuDispatch(pMenu);
 
-        LogQuickSandbox("[OK] Native Sandbox transition complete.");
+        LogQuickSandbox("[OK] Native Sandbox transition complete on %s.", g_offsets.versionLabel);
     }
 }
 
@@ -275,23 +470,30 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
 
         LogQuickSandbox("[INIT] /sandbox flag detected (target map ID: %d).", g_targetSandboxId);
 
+        // Select the address set of the running build (1.00, 1.01, 1.01.1-b3,
+        // 1.01.1-b3_debug or 1.02); unknown builds stay inert.
+        if (!DetectGameVersion()) {
+            g_sandboxArgPresent = false;
+            return TRUE;
+        }
+
         MH_STATUS mhInit = MH_Initialize();
         if (mhInit == MH_OK || mhInit == MH_ERROR_ALREADY_INITIALIZED) {
-            if (MH_CreateHook(reinterpret_cast<LPVOID>(ADDR_MENU_ENTER_INIT),
+            if (MH_CreateHook(reinterpret_cast<LPVOID>(g_offsets.menuEnterInit),
                 &hkMenuEnterInit,
                 reinterpret_cast<LPVOID*>(&oMenuEnterInit)) == MH_OK)
             {
-                MH_EnableHook(reinterpret_cast<LPVOID>(ADDR_MENU_ENTER_INIT));
-                LogQuickSandbox("[OK] Hooked FUN_00585300 at 0x%08X.", ADDR_MENU_ENTER_INIT);
+                MH_EnableHook(reinterpret_cast<LPVOID>(g_offsets.menuEnterInit));
+                LogQuickSandbox("[OK] Hooked menu init at 0x%08X (%s).", (unsigned)g_offsets.menuEnterInit, g_offsets.versionLabel);
             }
             else {
-                LogQuickSandbox("[ERROR] MH_CreateHook failed on 0x%08X.", ADDR_MENU_ENTER_INIT);
+                LogQuickSandbox("[ERROR] MH_CreateHook failed on 0x%08X (%s).", (unsigned)g_offsets.menuEnterInit, g_offsets.versionLabel);
             }
         }
     }
     else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
-        if (g_sandboxArgPresent) {
-            MH_DisableHook(reinterpret_cast<LPVOID>(ADDR_MENU_ENTER_INIT));
+        if (g_sandboxArgPresent && g_offsetsDetected) {
+            MH_DisableHook(reinterpret_cast<LPVOID>(g_offsets.menuEnterInit));
             MH_Uninitialize();
         }
     }

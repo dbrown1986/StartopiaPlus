@@ -1,0 +1,66 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.9.34728.123
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StartopiaPlusPatcher", "StartopiaPlusPatcher.vcxproj", "{9E4C1A77-3B2D-4F6A-8C51-1D0B7E5A2F43}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Core", "Core", "{02EA681E-C7D8-13C7-8484-4AC65E1B71E8}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Plugins", "Plugins", "{41576395-8526-4BC6-B4AE-198C455231BF}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Standalone Tools", "Standalone Tools", "{8873C589-E9A4-4E94-9AB7-439C04DE5BF7}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StartopiaPluginsLoader", "StartopiaPluginsLoader\StartopiaPluginsLoader.vcxproj", "{C98A91DA-B9D9-4936-9482-85478E008381}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "CheeseburgerMenu", "StartopiaPluginsLoader\CheeseburgerMenu\CheeseburgerMenu.vcxproj", "{61EAAACD-B1FB-418B-B78E-EB8C7B5461F5}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "QuickSandbox", "StartopiaPluginsLoader\QuickSandbox\QuickSandbox.vcxproj", "{980BFB44-F6D6-468F-AEFA-00DE39ADA336}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StartopiaDisplay", "StartopiaPluginsLoader\StartopiaDisplay\StartopiaDisplay.vcxproj", "{24C8E0F1-A3F6-42C5-A711-16583EED49F7}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StartopiaHUD", "StartopiaPluginsLoader\StartopiaHUD\StartopiaHUD.vcxproj", "{F3C2A905-6057-48B5-BE8D-354E7406C841}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StartopiaMusic", "StartopiaPluginsLoader\StartopiaMusic\StartopiaAudio.vcxproj", "{54F42553-CB34-44E9-B050-03891152FAA5}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "WAVtoTFA", "WAVtoTFA\WAVtoTFA.vcxproj", "{BEB480DF-52B5-4AFD-AD61-9E1FFCE25DCE}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Release|Win32 = Release|Win32
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{9E4C1A77-3B2D-4F6A-8C51-1D0B7E5A2F43}.Release|Win32.ActiveCfg = Release|Win32
+		{9E4C1A77-3B2D-4F6A-8C51-1D0B7E5A2F43}.Release|Win32.Build.0 = Release|Win32
+		{C98A91DA-B9D9-4936-9482-85478E008381}.Release|Win32.ActiveCfg = Release|Win32
+		{C98A91DA-B9D9-4936-9482-85478E008381}.Release|Win32.Build.0 = Release|Win32
+		{61EAAACD-B1FB-418B-B78E-EB8C7B5461F5}.Release|Win32.ActiveCfg = Release|Win32
+		{61EAAACD-B1FB-418B-B78E-EB8C7B5461F5}.Release|Win32.Build.0 = Release|Win32
+		{980BFB44-F6D6-468F-AEFA-00DE39ADA336}.Release|Win32.ActiveCfg = Release|Win32
+		{980BFB44-F6D6-468F-AEFA-00DE39ADA336}.Release|Win32.Build.0 = Release|Win32
+		{24C8E0F1-A3F6-42C5-A711-16583EED49F7}.Release|Win32.ActiveCfg = Release|Win32
+		{24C8E0F1-A3F6-42C5-A711-16583EED49F7}.Release|Win32.Build.0 = Release|Win32
+		{F3C2A905-6057-48B5-BE8D-354E7406C841}.Release|Win32.ActiveCfg = Release|Win32
+		{F3C2A905-6057-48B5-BE8D-354E7406C841}.Release|Win32.Build.0 = Release|Win32
+		{54F42553-CB34-44E9-B050-03891152FAA5}.Release|Win32.ActiveCfg = Release|Win32
+		{54F42553-CB34-44E9-B050-03891152FAA5}.Release|Win32.Build.0 = Release|Win32
+		{BEB480DF-52B5-4AFD-AD61-9E1FFCE25DCE}.Release|Win32.ActiveCfg = Release|Win32
+		{BEB480DF-52B5-4AFD-AD61-9E1FFCE25DCE}.Release|Win32.Build.0 = Release|Win32
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{9E4C1A77-3B2D-4F6A-8C51-1D0B7E5A2F43} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{C98A91DA-B9D9-4936-9482-85478E008381} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{61EAAACD-B1FB-418B-B78E-EB8C7B5461F5} = {41576395-8526-4BC6-B4AE-198C455231BF}
+		{980BFB44-F6D6-468F-AEFA-00DE39ADA336} = {41576395-8526-4BC6-B4AE-198C455231BF}
+		{24C8E0F1-A3F6-42C5-A711-16583EED49F7} = {41576395-8526-4BC6-B4AE-198C455231BF}
+		{F3C2A905-6057-48B5-BE8D-354E7406C841} = {41576395-8526-4BC6-B4AE-198C455231BF}
+		{54F42553-CB34-44E9-B050-03891152FAA5} = {41576395-8526-4BC6-B4AE-198C455231BF}
+		{BEB480DF-52B5-4AFD-AD61-9E1FFCE25DCE} = {8873C589-E9A4-4E94-9AB7-439C04DE5BF7}
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {2B7E4C19-58A3-4F0D-9E62-1C4D8B7A3F56}
+	EndGlobalSection
+EndGlobal

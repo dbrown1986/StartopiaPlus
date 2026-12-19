@@ -1,6 +1,6 @@
 # StartopiaAudio
 
-A native high-fidelity audio replacement plugin for **Startopia (v1.01)** that bypasses the engine's 22.05 kHz `.TFA` bottleneck to stream lossless `.flac`, `.mp3`, and `.ogg` tracks at their native sample rates (44.1 kHz, 48 kHz, 96 kHz, etc.) while preserving Startopia's original music state machine behavior.
+A native high-fidelity audio replacement plugin for **Startopia (1.00, 1.01, 1.01.1-b3, 1.01.1-b3_debug and 1.02)** that bypasses the engine's 22.05 kHz `.TFA` bottleneck to stream lossless `.flac`, `.mp3`, and `.ogg` tracks at their native sample rates (44.1 kHz, 48 kHz, 96 kHz, etc.) while preserving Startopia's original music state machine behavior.
 
 ## Features
 

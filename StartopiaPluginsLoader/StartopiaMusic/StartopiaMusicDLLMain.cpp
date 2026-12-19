@@ -1,6 +1,6 @@
-// Startopia v1.01 Hi-Fi Music Plugin
-// Untested on vanilla Startopia
-// Recommended to use with Startopia+ v1.01
+// Startopia Hi-Fi Music Plugin (StartopiaAudio)
+// Supports Startopia 1.00, 1.01, 1.01.1-b3, 1.01.1-b3_debug and 1.02.
+// Recommended to use with Startopia+
 
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
@@ -44,19 +44,123 @@ extern "C" {
 #pragma comment(lib, "dsound.lib")
 
 // ==============================================================================
-// Startopia v1.01 Verified Audio Engine Addresses (TimeDateStamp: 0x3B727110)
+// Startopia Audio Engine Addresses - one table per supported game build
+//
+//   1.00            TimeDateStamp 0x3B1043EA
+//   1.01            TimeDateStamp 0x3B727110
+//   1.01.1-b3       TimeDateStamp 0x60985B0A
+//   1.01.1-b3_debug TimeDateStamp 0x625AC486
+//   1.02            TimeDateStamp 0x4129209B
+//
+// Every address below was matched from the verified 1.01 addresses through the
+// Ghidra dumps of each build and confirmed against the exe bytes
+// (tools/verify_music_addresses.py). streamIsPlaying = 0 means the build has
+// no standalone "is playing" helper; the plugin then uses the active byte.
 // ==============================================================================
-static constexpr uintptr_t ADDR_FORCE_TFA_EXT = 0x006C8930; // FUN_006c8930
-static constexpr uintptr_t ADDR_TFA_PACK_FLAG = 0x0079CE9C; // non-zero during /tfa packing
-static constexpr uintptr_t ADDR_STREAM_START_TRACK = 0x006D2350; // FUN_006d2350(pStreamer, pszPath, p2, loopFlag, p4)
-static constexpr uintptr_t ADDR_STREAM_STOP_TRACK = 0x006D2530; // FUN_006d2530(pStreamer, immediate)
-static constexpr uintptr_t ADDR_STREAM_IS_PLAYING = 0x006D2580; // int __fastcall FUN_006d2580(uint pStreamer)
-static constexpr uintptr_t ADDR_STREAM_SET_VOLUME = 0x006D2BA0; // void __thiscall FUN_006d2ba0(void* this, float param_1, float param_2)
-static constexpr uintptr_t ADDR_MISSION_DESTROY = 0x004FDB20; // FUN_004fdb20 (clears DAT_009b94a4 = 0 on level exit)
-static constexpr uintptr_t ADDR_MAIN_MUSIC_STREAMER = 0x00CBD978; // &DAT_00cbd978 (Menu, Credits, Deck 0/1/2 music)
-static constexpr uintptr_t ADDR_SPEECH_STREAMER = 0x00CBD798; // &DAT_00cbd798 (VAL / Trader / Notification speech streamer)
-static constexpr uintptr_t ADDR_MUSIC_STATE_VAR = 0x009B91CC; // DAT_009b91cc (1=tune1, 2=menu/esc, 3=gameplay, 4=viewport, 5=credits)
-static constexpr uintptr_t ADDR_MISSION_ACTIVE_PTR = 0x009B94A4; // DAT_009b94a4 (non-null while a level/sandbox session is loaded)
+struct MusicOffsets {
+    const char* label;
+    uintptr_t forceTfaExt;      // force ".wav" extension on a path
+    uintptr_t tfaPackFlag;      // non-zero while the game packs /tfa files
+    uintptr_t streamStartTrack; // void __thiscall(pStreamer, path, p2, loop, p4)
+    uintptr_t streamStopTrack;  // void __thiscall(pStreamer, immediate)
+    uintptr_t streamIsPlaying;  // int __fastcall(pStreamer), 0 = inline check
+    uintptr_t streamSetVolume;  // void __thiscall(pStreamer, v1, v2)
+    uintptr_t missionDestroy;   // clears mission-active ptr, stops both streams
+    uintptr_t mainMusicStreamer;// music streamer object address
+    uintptr_t speechStreamer;   // speech streamer object address
+    uintptr_t musicStateVar;    // 1=tune1, 2=menu/esc, 3=gameplay, 4=viewport, 5=credits
+    uintptr_t missionActivePtr; // non-null while a level/sandbox session is loaded
+    uint32_t streamVolumeOffset;// streamer + this = float volume
+    uint32_t streamActiveOffset;// streamer + this = active byte
+    uint32_t streamerObjOffset; // streamer + this = DSP object pointer
+    const uint8_t* sig;         // fallback code signature at forceTfaExt
+    uint32_t sigLen;
+};
+
+static const uint8_t kMusicSig_1_00[36] = {0x53,0x8B,0xD9,0x8B,0xC3,0x80,0x3B,0x00,0x74,0x10,0x80,0x38,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x48,0x01,0x40,0x84,0xC9,0x75,0xF0,0x68,0xFC,0x87,0x78,0x00,0x53,0xE8,0x3A,0x05,0x05};
+static const uint8_t kMusicSig_1_01[36] = {0x53,0x8B,0xD9,0x8B,0xC3,0x80,0x3B,0x00,0x74,0x10,0x80,0x38,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x48,0x01,0x40,0x84,0xC9,0x75,0xF0,0x68,0x74,0x4D,0x79,0x00,0x53,0xE8,0x3A,0x05,0x05};
+static const uint8_t kMusicSig_b3[36]   = {0x56,0x8B,0xF1,0x8B,0xC6,0x8A,0x16,0x84,0xD2,0x74,0x15,0x0F,0x1F,0x44,0x00,0x00,0x80,0xFA,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x50,0x01,0x40,0x84,0xD2,0x75,0xF0,0x68,0xF0,0x34,0x7A};
+static const uint8_t kMusicSig_b3d[36]  = {0x56,0x8B,0xF1,0x8B,0xC6,0x8A,0x16,0x84,0xD2,0x74,0x15,0x0F,0x1F,0x44,0x00,0x00,0x80,0xFA,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x50,0x01,0x40,0x84,0xD2,0x75,0xF0,0x68,0x90,0xD8,0x7A};
+static const uint8_t kMusicSig_1_02[36] = {0x55,0x8B,0xEC,0x83,0xEC,0x40,0x56,0x57,0x89,0x55,0xF4,0x89,0x4D,0xF8,0x8B,0x0D,0x74,0x6E,0xD6,0x00,0xE8,0x07,0xF9,0xFF,0xFF,0x89,0x45,0xF0,0x8B,0x45,0xF4,0x89,0x45,0xEC,0x8B,0x4D};
+
+static const MusicOffsets OFFSETS_1_00 = {
+    "1.00", 0x006BCD10, 0x007908A4, 0x006C6730, 0x006C6910, 0x006C6960,
+    0x006C6F80, 0x004F5DC0, 0x00CAEFA0, 0x00CAEDC0, 0x009AC144, 0x009AC41C,
+    0x14B, 0x14F, 0x12B, kMusicSig_1_00, 36
+};
+static const MusicOffsets OFFSETS_1_01 = {
+    "1.01", 0x006C8930, 0x0079CE9C, 0x006D2350, 0x006D2530, 0x006D2580,
+    0x006D2BA0, 0x004FDB20, 0x00CBD978, 0x00CBD798, 0x009B91CC, 0x009B94A4,
+    0x14B, 0x14F, 0x12B, kMusicSig_1_01, 36
+};
+static const MusicOffsets OFFSETS_B3 = {
+    "1.01.1-b3", 0x00562E40, 0x0080E6A8, 0x0056DC80, 0x0056E9D0, 0x0056DC00,
+    0x0056D2D0, 0x0068E410, 0x0080DE50, 0x00A6D428, 0x0083E3B4, 0x00BFBD80,
+    0x14B, 0x14F, 0x12B, kMusicSig_b3, 36
+};
+static const MusicOffsets OFFSETS_B3_DEBUG = {
+    "1.01.1-b3_debug", 0x005651C0, 0x0081B6C0, 0x005710E0, 0x00572E10, 0,
+    0x00570380, 0x00692FC0, 0x0081AE50, 0x00A7A960, 0x0084B574, 0x00C092E0,
+    0x163, 0x167, 0x143, kMusicSig_b3d, 36
+};
+static const MusicOffsets OFFSETS_1_02 = {
+    "1.02", 0x007AE650, 0x00907AD4, 0x007BD110, 0x007BD3C0, 0x007BD440,
+    0x007BDDB0, 0x00529EB0, 0x00D7FDD8, 0x00D7FBE8, 0x00A7BC60, 0x00A7B2F0,
+    0x14B, 0x14F, 0x12B, kMusicSig_1_02, 36
+};
+
+static MusicOffsets g_offsets = {};
+static bool g_engineBuildSupported = false;
+
+static bool DetectEngineOffsets()
+{
+    const MusicOffsets* candidates[5] = {
+        &OFFSETS_1_00, &OFFSETS_1_01, &OFFSETS_B3, &OFFSETS_B3_DEBUG, &OFFSETS_1_02
+    };
+    const DWORD timestamps[5] = {
+        0x3B1043EAu, 0x3B727110u, 0x60985B0Au, 0x625AC486u, 0x4129209Bu
+    };
+
+    DWORD timestamp = 0;
+    __try {
+        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(GetModuleHandleA(nullptr));
+        auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const BYTE*>(dos) + dos->e_lfanew);
+        timestamp = nt->FileHeader.TimeDateStamp;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        timestamp = 0;
+    }
+
+    for (int i = 0; i < 5; ++i) {
+        if (timestamp == timestamps[i]) {
+            g_offsets = *candidates[i];
+            return true;
+        }
+    }
+
+    // Repacked builds may change the PE TimeDateStamp without touching code:
+    // compare the bytes at the forceTfaExt function instead.
+    __try {
+        for (int i = 0; i < 5; ++i) {
+            const MusicOffsets* c = candidates[i];
+            bool match = true;
+            for (uint32_t j = 0; j < c->sigLen; ++j) {
+                if (*reinterpret_cast<const volatile uint8_t*>(c->forceTfaExt + j) != c->sig[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                g_offsets = *c;
+                return true;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    g_offsets = MusicOffsets{};
+    return false;
+}
 
 enum class CustomAudioExt { None, Mp3, Flac, Ogg };
 
@@ -79,7 +183,7 @@ static tStreamStartTrack     oStreamStartTrack = nullptr;
 static tStreamStopTrack      oStreamStopTrack = nullptr;
 static tStreamSetVolume      oStreamSetVolume = nullptr;
 static tMissionDestroy       oMissionDestroy = nullptr;
-static tStreamIsPlaying      fnStreamIsPlaying = reinterpret_cast<tStreamIsPlaying>(ADDR_STREAM_IS_PLAYING);
+static tStreamIsPlaying      fnStreamIsPlaying = nullptr;
 static tDirectSoundCreate    oDirectSoundCreate = nullptr;
 static tDS_CreateSoundBuffer oDS_CreateSoundBuffer = nullptr;
 static tDSB_Play             oDSB_Play = nullptr;
@@ -188,8 +292,9 @@ static bool IsStartopiaWindowFocused()
 
 static int ReadEngineMusicState()
 {
+    if (!g_engineBuildSupported) return 0;
     __try {
-        return *reinterpret_cast<const int*>(ADDR_MUSIC_STATE_VAR);
+        return *reinterpret_cast<const int*>(g_offsets.musicStateVar);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
@@ -198,8 +303,9 @@ static int ReadEngineMusicState()
 
 static bool IsMissionObjectAlive()
 {
+    if (!g_engineBuildSupported) return false;
     __try {
-        return (*reinterpret_cast<const uintptr_t*>(ADDR_MISSION_ACTIVE_PTR)) != 0;
+        return (*reinterpret_cast<const uintptr_t*>(g_offsets.missionActivePtr)) != 0;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -208,9 +314,15 @@ static bool IsMissionObjectAlive()
 
 static bool IsSpeechStreamerActiveInEngine()
 {
+    if (!g_engineBuildSupported) return false;
     __try {
-        uint8_t activeFlag = *reinterpret_cast<const uint8_t*>(ADDR_SPEECH_STREAMER + 0x14F);
-        int dsPlaying = fnStreamIsPlaying ? fnStreamIsPlaying(ADDR_SPEECH_STREAMER) : 0;
+        uintptr_t streamer = g_offsets.speechStreamer;
+        uint8_t activeFlag = *reinterpret_cast<const uint8_t*>(streamer + g_offsets.streamActiveOffset);
+        // Builds without a standalone "is playing" helper (1.01.1-b3_debug)
+        // rely on the active byte alone; their start/stop functions set and
+        // clear that byte.
+        int dsPlaying = (g_offsets.streamIsPlaying && fnStreamIsPlaying)
+            ? fnStreamIsPlaying(streamer) : 0;
         return (activeFlag != 0) || (dsPlaying != 0);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -717,7 +829,7 @@ private:
     {
         float baseVol = 1.0f;
         __try {
-            const float* pVol = reinterpret_cast<const float*>(ADDR_MAIN_MUSIC_STREAMER + 0x14B);
+            const float* pVol = reinterpret_cast<const float*>(g_offsets.mainMusicStreamer + g_offsets.streamVolumeOffset);
             float v = *pVol;
             if (v >= 0.0f && v <= 1.0f) baseVol = v;
         }
@@ -1251,7 +1363,7 @@ static void HandleTrackTransitionRequest(void* pStreamer, const char* pszRequest
     std::string lowerPath = ToLowerStr(pszRequestedPath);
 
     // 0. Ignore speech/voiceover lines on 0x00CBD798 (ducking is handled automatically via ReadEffectiveMusicVolume)
-    if (streamerAddr == ADDR_SPEECH_STREAMER || lowerPath.find("speech") != std::string::npos) {
+    if (streamerAddr == g_offsets.speechStreamer || lowerPath.find("speech") != std::string::npos) {
         return;
     }
 
@@ -1459,7 +1571,7 @@ static void HotkeyWatcherLoop()
 // ==============================================================================
 static void __fastcall HookedForceTfaExt(char* pszPath)
 {
-    uint8_t isTfaPackMode = *reinterpret_cast<const uint8_t*>(ADDR_TFA_PACK_FLAG);
+    uint8_t isTfaPackMode = *reinterpret_cast<const uint8_t*>(g_offsets.tfaPackFlag);
     if (isTfaPackMode == 0 && pszPath) {
         std::string customPath, matchingTfa;
         if (ResolveTrackFiles(pszPath, customPath, matchingTfa) != CustomAudioExt::None) {
@@ -1488,7 +1600,7 @@ static void __fastcall HookedStreamStopTrack(void* pStreamer, void* /*edx*/, cha
 static void __fastcall HookedStreamSetVolume(void* pStreamer, void* /*edx*/, float param1, float param2)
 {
     uintptr_t addr = reinterpret_cast<uintptr_t>(pStreamer);
-    if (addr == ADDR_MAIN_MUSIC_STREAMER) {
+    if (addr == g_offsets.mainMusicStreamer) {
         if (param2 > 0.001f && param2 < 0.99f) {
             float duckLevel = (param2 < 0.35f) ? 0.40f : param2;
             g_engineMusicDuckScale.store(duckLevel);
@@ -1601,11 +1713,24 @@ static void InstallAudioHooks()
 
     if (MH_Initialize() != MH_OK && MH_Initialize() != MH_ERROR_ALREADY_INITIALIZED) return;
 
-    MH_CreateHook(reinterpret_cast<LPVOID>(ADDR_FORCE_TFA_EXT), &HookedForceTfaExt, reinterpret_cast<LPVOID*>(&oForceTfaExt));
-    MH_CreateHook(reinterpret_cast<LPVOID>(ADDR_STREAM_START_TRACK), &HookedStreamStartTrack, reinterpret_cast<LPVOID*>(&oStreamStartTrack));
-    MH_CreateHook(reinterpret_cast<LPVOID>(ADDR_STREAM_STOP_TRACK), &HookedStreamStopTrack, reinterpret_cast<LPVOID*>(&oStreamStopTrack));
-    MH_CreateHook(reinterpret_cast<LPVOID>(ADDR_STREAM_SET_VOLUME), &HookedStreamSetVolume, reinterpret_cast<LPVOID*>(&oStreamSetVolume));
-    MH_CreateHook(reinterpret_cast<LPVOID>(ADDR_MISSION_DESTROY), &HookedMissionDestroy, reinterpret_cast<LPVOID*>(&oMissionDestroy));
+    g_engineBuildSupported = DetectEngineOffsets();
+    if (!g_engineBuildSupported) {
+        // The engine hooks, the DirectSound hooks and the hotkey thread need
+        // build-specific game addresses. On an unknown build stay inert so the
+        // game's own audio start-up is not touched.
+        g_hooksInstalled = true;
+        LogAudio("[Init] Unknown Startopia build; plugin disabled.\n");
+        return;
+    }
+    LogAudio("[Init] Detected Startopia %s engine.\n", g_offsets.label);
+    fnStreamIsPlaying = g_offsets.streamIsPlaying
+        ? reinterpret_cast<tStreamIsPlaying>(g_offsets.streamIsPlaying)
+        : nullptr;
+    MH_CreateHook(reinterpret_cast<LPVOID>(g_offsets.forceTfaExt), &HookedForceTfaExt, reinterpret_cast<LPVOID*>(&oForceTfaExt));
+    MH_CreateHook(reinterpret_cast<LPVOID>(g_offsets.streamStartTrack), &HookedStreamStartTrack, reinterpret_cast<LPVOID*>(&oStreamStartTrack));
+    MH_CreateHook(reinterpret_cast<LPVOID>(g_offsets.streamStopTrack), &HookedStreamStopTrack, reinterpret_cast<LPVOID*>(&oStreamStopTrack));
+    MH_CreateHook(reinterpret_cast<LPVOID>(g_offsets.streamSetVolume), &HookedStreamSetVolume, reinterpret_cast<LPVOID*>(&oStreamSetVolume));
+    MH_CreateHook(reinterpret_cast<LPVOID>(g_offsets.missionDestroy), &HookedMissionDestroy, reinterpret_cast<LPVOID*>(&oMissionDestroy));
     MH_CreateHookApi(L"dsound.dll", "DirectSoundCreate", &HookedDirectSoundCreate, reinterpret_cast<LPVOID*>(&oDirectSoundCreate));
     MH_CreateHookApi(L"kernel32.dll", "GetFileAttributesA", &HookedGetFileAttributesA, reinterpret_cast<LPVOID*>(&oGetFileAttributesA));
     MH_CreateHookApi(L"kernel32.dll", "CreateFileA", &HookedCreateFileA, reinterpret_cast<LPVOID*>(&oCreateFileA));
