@@ -15,7 +15,7 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="MinHook.h">
+    <ClInclude Include="..\..\Shared\MinHook.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
@@ -25,6 +25,6 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <Library Include="libMinHook.x86.lib" />
+    <Library Include="..\..\Shared\libMinHook.x86.lib" />
   </ItemGroup>
 </Project>

@@ -15,12 +15,12 @@
 #include <vector>
 #include <queue>
 #include <mutex>
-#include "MinHook.h"
+#include "../../Shared/MinHook.h"
 
 // Dear ImGui Headers (External DX11 + Win32 Overlay)
-#include "imgui.h"
-#include "imgui_impl_win32.h"
-#include "imgui_impl_dx11.h"
+#include "../../Shared/imgui.h"
+#include "../../Shared/imgui_impl_win32.h"
+#include "../../Shared/imgui_impl_dx11.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "d3d11.lib")

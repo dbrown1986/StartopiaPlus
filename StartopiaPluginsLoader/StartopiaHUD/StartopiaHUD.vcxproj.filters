@@ -15,22 +15,22 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="buffer.h">
+    <ClInclude Include="..\..\Shared\buffer.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="hde32.h">
+    <ClInclude Include="..\..\Shared\hde32.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="MinHook.h">
+    <ClInclude Include="..\..\Shared\MinHook.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="pstdint.h">
+    <ClInclude Include="..\..\Shared\pstdint.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="table32.h">
+    <ClInclude Include="..\..\Shared\table32.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="trampoline.h">
+    <ClInclude Include="..\..\Shared\trampoline.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
@@ -38,16 +38,16 @@
     <ClCompile Include="StartopiaHUDDLLMain.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="buffer.c">
+    <ClCompile Include="..\..\Shared\buffer.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="hde32.c">
+    <ClCompile Include="..\..\Shared\hook.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="hook.c">
+    <ClCompile Include="..\..\Shared\trampoline.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="trampoline.c">
+    <ClCompile Include="..\..\Shared\hde32.c">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>

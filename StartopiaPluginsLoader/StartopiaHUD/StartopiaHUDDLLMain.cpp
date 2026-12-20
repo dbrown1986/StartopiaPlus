@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
-#include "MinHook.h"
+#include "..\..\Shared\MinHook.h"
 
 // ==============================================================================
 // Multi-Version Engine Address Table

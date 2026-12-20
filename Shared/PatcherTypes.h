@@ -212,6 +212,14 @@ extern const PayloadSpan kPayloadSpans_1_02[kCommonSlotCount];
 // -----------------------------------------------------------------------------
 namespace patcher {
 
+// Optional progress sink. A GUI front end sets this to show a progress bar.
+// percent runs from 0 to 100; stage is a short English description.
+typedef void (*ProgressFn)(int percent, const char* stage);
+void SetProgressCallback(ProgressFn fn);
+
+// True when the image already carries the patcher's .mod/.moddat sections.
+bool IsAlreadyPatched(const std::vector<uint8_t>& image);
+
 // Restores or creates <exe>.bak and leaves the clean base there.
 bool PrepareBase(const char* exePath, const char* bakPath, std::string& err);
 

@@ -12,7 +12,7 @@
 // That way each patched exe only uses sections placed next to its own image
 // and never depends on another version's address layout.
 // =============================================================================
-#include "PatcherTypes.h"
+#include "../PatcherTypes.h"
 
 #include <cstring>
 

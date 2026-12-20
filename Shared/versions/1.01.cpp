@@ -142,28 +142,6 @@ __declspec(naked) static void Trampoline_CreateWindowExA()
 #pragma code_seg(".payload$215")
 __declspec(naked) static void End_CreateWindowExA() { __asm { mov eax, 0x0B } }
 
-// Replaces the 6-byte indirect call at 0x0071BC46 in the CRT startup
-// (FF 15 0C C1 73 00 = call dword ptr [GetCommandLineA IAT]). This is the
-// first GetCommandLineA call in the process, before WinMain reads the
-// arguments. Loads the plugins first, so Display's GetCommandLineA hook can
-// add "/rWxHx16" before the game parses it. Then jumps through the same IAT
-// slot: if a plugin hooked it, the hook runs and calls the real function;
-// otherwise the slot points at the real function. CALL + NOP layout means the
-// return address is 0x0071BC4B (the NOP), so execution continues at 0x0071BC4C.
-#pragma code_seg(".payload$216")
-__declspec(naked) static void Trampoline_GetCommandLineA()
-{
-    __asm {
-        pushad
-        mov eax, ds: [0x00CCD010]    // cfg->pEnsurePluginsLoaded
-        call eax
-        popad
-        mov eax, ds: [0x0073C10C]    // startopia.exe IAT slot: GetCommandLineA
-        jmp eax
-    }
-}
-#pragma code_seg(".payload$217")
-__declspec(naked) static void End_GetCommandLineA() { __asm { mov eax, 0x0C } }
 
 #pragma runtime_checks("", restore)
 #pragma auto_inline(on)
@@ -177,7 +155,7 @@ extern const PayloadSpan kTrampolines_1_01[kTrampolineSlotCount] = {
     { reinterpret_cast<const void*>(&Trampoline_LoopBound), reinterpret_cast<const void*>(&End_LoopBound) },
     { reinterpret_cast<const void*>(&Trampoline_CreateWindowExA), reinterpret_cast<const void*>(&End_CreateWindowExA) },
     { nullptr,                        nullptr                },  // no menu guard hook
-    { reinterpret_cast<const void*>(&Trampoline_GetCommandLineA), reinterpret_cast<const void*>(&End_GetCommandLineA) },
+    { nullptr,                        nullptr                },  // no early GetCommandLineA hook
 };
 
 extern const VersionTargets kTargets_1_01 = {
@@ -204,7 +182,7 @@ extern const VersionTargets kTargets_1_01 = {
         /* menuGuardSite    */ 0,
         /* menuGuardLen     */ 0,
         /* missionStartSite */ 0x005863AA,
-        /* cmdLineSite      */ 0x0071BC46,   // CRT startup: GetCommandLineA before WinMain
+        /* cmdLineSite      */ 0,            // plugins load at CreateWindowExA
     },
     /* modSectionVA */ 0x00CCD000,
     /* stateVA      */ 0x00CCF000,

@@ -16,60 +16,63 @@
       <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
       <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
     </Filter>
+    <Filter Include="Payloads">
+      <UniqueIdentifier>{59112306-a713-4fef-bd16-08c9b486c0c5}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="StartopiaPlusPatcher.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="PatcherCore.cpp">
+    <ClCompile Include=".\Shared\PatcherCore.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="Payload_1_00.cpp">
+    <ClCompile Include=".\Shared\payloads\Payload_1_00.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="Payload_1_01.cpp">
+    <ClCompile Include=".\Shared\payloads\Payload_1_01.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="Payload_1_01_1_b3.cpp">
+    <ClCompile Include=".\Shared\payloads\Payload_1_01_1_b3.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="Payload_1_01_1_b3_debug.cpp">
+    <ClCompile Include=".\Shared\payloads\Payload_1_01_1_b3_debug.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="Payload_1_02.cpp">
+    <ClCompile Include=".\Shared\payloads\Payload_1_02.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="versions\1.00.cpp">
-      <Filter>Version Files</Filter>
+    <ClCompile Include=".\Shared\versions\1.00.cpp">
+      <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="versions\1.01.cpp">
-      <Filter>Version Files</Filter>
+    <ClCompile Include=".\Shared\versions\1.01.cpp">
+      <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="versions\1.01.1-b3.cpp">
-      <Filter>Version Files</Filter>
+    <ClCompile Include=".\Shared\versions\1.01.1-b3.cpp">
+      <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="versions\1.01.1-b3_debug.cpp">
-      <Filter>Version Files</Filter>
+    <ClCompile Include=".\Shared\versions\1.01.1-b3_debug.cpp">
+      <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="versions\1.02.cpp">
-      <Filter>Version Files</Filter>
+    <ClCompile Include=".\Shared\versions\1.02.cpp">
+      <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="PatcherTypes.h">
+    <ClInclude Include=".\Shared\PatcherTypes.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="PayloadCommonImpl.h">
+    <ClInclude Include=".\Shared\payloads\PayloadCommonImpl.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="..\StartopiaPlusPatcher.rc">
+    <ResourceCompile Include=".\StartopiaPlusPatcher.rc">
       <Filter>Resource Files</Filter>
     </ResourceCompile>
   </ItemGroup>
   <ItemGroup>
-    <Image Include="..\startopia_plus.ico">
+    <Image Include=".\startopia_plus.ico">
       <Filter>Resource Files</Filter>
     </Image>
   </ItemGroup>

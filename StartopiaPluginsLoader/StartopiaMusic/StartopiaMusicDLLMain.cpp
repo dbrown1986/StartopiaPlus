@@ -24,13 +24,13 @@
 #include <algorithm>
 #include <cctype>
 
-#include "MinHook.h"
+#include "..\..\Shared\MinHook.h"
 
 #define DR_MP3_IMPLEMENTATION
-#include "dr_mp3.h"
+#include "..\..\Shared\dr_mp3.h"
 
 #define DR_FLAC_IMPLEMENTATION
-#include "dr_flac.h"
+#include "..\..\Shared\dr_flac.h"
 
 extern "C" {
     typedef struct stb_vorbis stb_vorbis;

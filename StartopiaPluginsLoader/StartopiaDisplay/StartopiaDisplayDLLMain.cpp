@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include "MinHook.h"
+#include "..\..\Shared\MinHook.h"
 
 #pragma comment(lib, "Psapi.lib")
 

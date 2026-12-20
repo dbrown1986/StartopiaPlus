@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
-#include "MinHook.h"
+#include "..\..\Shared\MinHook.h"
 
 // ==============================================================================
 // Per-Build Engine Addresses (Startopia 1.00, 1.01, 1.01.1-b3, 1.01.1-b3_debug, 1.02)

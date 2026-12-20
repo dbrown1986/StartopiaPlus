@@ -15,10 +15,10 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="pstdint.h">
+    <ClInclude Include="..\..\Shared\pstdint.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="table32.h">
+    <ClInclude Include="..\..\Shared\table32.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
@@ -26,19 +26,19 @@
     <ClCompile Include="StartopiaMusicDLLMain.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="hde32.c">
+    <ClCompile Include="..\..\Shared\hde32.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="hook.c">
+    <ClCompile Include="..\..\Shared\hook.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="trampoline.c">
+    <ClCompile Include="..\..\Shared\trampoline.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="buffer.c">
+    <ClCompile Include="..\..\Shared\buffer.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="stb_vorbis.c">
+    <ClCompile Include="..\..\Shared\stb_vorbis.c">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>

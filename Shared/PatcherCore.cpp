@@ -13,6 +13,13 @@
 namespace patcher {
 namespace {
 
+ProgressFn g_progressFn = nullptr;
+
+void ReportProgress(int percent, const char* stage)
+{
+    if (g_progressFn) g_progressFn(percent, stage);
+}
+
 struct FnSpan {
     uintptr_t start;
     uintptr_t end;
@@ -220,8 +227,19 @@ static void PrintImageInfo(const char* label, const std::vector<uint8_t>& image)
 // =============================================================================
 // Public API
 // =============================================================================
+void SetProgressCallback(ProgressFn fn)
+{
+    g_progressFn = fn;
+}
+
+bool IsAlreadyPatched(const std::vector<uint8_t>& image)
+{
+    return HasPatchedSections(image);
+}
+
 bool PrepareBase(const char* exePath, const char* bakPath, std::string& err)
 {
+    ReportProgress(3, "Checking the game file and the backup");
     std::vector<uint8_t> exeImg, bakImg;
     bool exeRead = ReadFileImage(exePath, exeImg);
     bool bakRead = ReadFileImage(bakPath, bakImg);
@@ -340,6 +358,7 @@ bool ApplyVersionPatch(const VersionPatch& version,
                        const char* exePath,
                        std::string& err)
 {
+    ReportProgress(20, "Checking the PE header");
     if (!version.targets || !version.trampolines || !version.payloadSpans) {
         err = std::string("[ERROR] No patch mapping for Startopia ") + version.name + ".\n";
         return false;
@@ -384,6 +403,7 @@ bool ApplyVersionPatch(const VersionPatch& version,
         return false;
     }
 
+    ReportProgress(35, "Checking the injected code");
     // ---- Collect and verify the payload spans --------------------------------
     // A nullptr start marks an unused (optional) slot. Used spans must be
     // non-empty and follow each other in slot order.
@@ -419,6 +439,7 @@ bool ApplyVersionPatch(const VersionPatch& version,
         return false;
     }
 
+    ReportProgress(50, "Adding the Startopia+ sections");
     // ---- Append .mod and .moddat --------------------------------------------
     WORD numSections = nt->FileHeader.NumberOfSections;
     IMAGE_SECTION_HEADER* secTable = IMAGE_FIRST_SECTION(nt);
@@ -487,6 +508,7 @@ bool ApplyVersionPatch(const VersionPatch& version,
         pe.resize(static_cast<size_t>(moddatRawOffset) + PatchLayout::kStateSize, 0x00);
     }
 
+    ReportProgress(65, "Writing the plugin loader and mission code");
     // ---- Emit the payload in slot order -------------------------------------
     uint8_t* dst = pe.data() + modRawOffset + PatchLayout::kConstantsReserve;
     uint32_t curVA = modVA + PatchLayout::kConstantsReserve;
@@ -541,6 +563,7 @@ bool ApplyVersionPatch(const VersionPatch& version,
     std::strcpy(cfg->szPluginLoader, "StartopiaPluginsLoader.dll");
     std::strcpy(cfg->szVersionFmt, t.versionFmt ? t.versionFmt : "%d.%02d-StartopiaPlus");
 
+    ReportProgress(80, "Adding the Startopia+ version label");
     // ---- Version label -------------------------------------------------------
     uint32_t vaVersionFmt = modVA +
         static_cast<uint32_t>(offsetof(PatchConstants, szVersionFmt));
@@ -549,6 +572,7 @@ bool ApplyVersionPatch(const VersionPatch& version,
             t.versionFmtScanStart, t.versionFmtScanEnd);
     }
 
+    ReportProgress(85, "Adding the game hooks");
     // ---- Plugin loader on the first GetCommandLineA call ---------------------
     // Some builds (1.00) read GetCommandLineA in WinMain before the first
     // CreateWindowExA, so plugins that patch the command line (Display adds
@@ -624,6 +648,7 @@ bool ApplyVersionPatch(const VersionPatch& version,
         return false;
     }
 
+    ReportProgress(92, "Checking the patched file");
     // ---- Validate the finished PE header before writing ---------------------
     {
         auto* outDos = reinterpret_cast<const IMAGE_DOS_HEADER*>(pe.data());
@@ -655,6 +680,7 @@ bool ApplyVersionPatch(const VersionPatch& version,
             outSoi, static_cast<unsigned>(outCount), modVA, stateVA);
     }
 
+    ReportProgress(97, "Saving the patched game file");
     // ---- Write the patched exe ----------------------------------------------
     std::ofstream outFile(exePath, std::ios::binary);
     if (!outFile) {

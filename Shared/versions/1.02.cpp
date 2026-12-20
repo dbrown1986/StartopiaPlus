@@ -189,25 +189,6 @@ __declspec(naked) static void Trampoline_CreateWindowExA()
 #pragma code_seg(".payload$515")
 __declspec(naked) static void End_CreateWindowExA() { __asm { mov eax, 0x66 } }
 
-// Replaces the 6-byte indirect call at 0x0080CA04 in the CRT startup
-// (FF 15 78 C0 88 00 = call dword ptr [GetCommandLineA IAT]). This is the
-// first GetCommandLineA call in the process, before WinMain reads its
-// arguments. Loads the plugins first, then jumps through the same IAT slot so
-// a plugin hook on GetCommandLineA still runs. Resumes at 0x0080CA0A.
-#pragma code_seg(".payload$518")
-__declspec(naked) static void Trampoline_GetCommandLineA()
-{
-    __asm {
-        pushad
-        mov eax, ds: [0x00D8F010]    // cfg->pEnsurePluginsLoaded
-        call eax
-        popad
-        mov eax, ds: [0x0088C078]    // startopia.exe IAT slot: GetCommandLineA
-        jmp eax
-    }
-}
-#pragma code_seg(".payload$519")
-__declspec(naked) static void End_GetCommandLineA() { __asm { mov eax, 0x67 } }
 
 #pragma runtime_checks("", restore)
 #pragma auto_inline(on)
@@ -221,7 +202,7 @@ extern const PayloadSpan kTrampolines_1_02[kTrampolineSlotCount] = {
     { reinterpret_cast<const void*>(&Trampoline_LoopBound), reinterpret_cast<const void*>(&End_LoopBound) },
     { reinterpret_cast<const void*>(&Trampoline_CreateWindowExA), reinterpret_cast<const void*>(&End_CreateWindowExA) },
     { reinterpret_cast<const void*>(&Trampoline_MenuGuard), reinterpret_cast<const void*>(&End_MenuGuard) },
-    { reinterpret_cast<const void*>(&Trampoline_GetCommandLineA), reinterpret_cast<const void*>(&End_GetCommandLineA) },
+    { nullptr,                        nullptr                },  // no early GetCommandLineA hook
 };
 
 extern const VersionTargets kTargets_1_02 = {
@@ -248,7 +229,7 @@ extern const VersionTargets kTargets_1_02 = {
         /* menuGuardSite    */ 0x005C44F8,
         /* menuGuardLen     */ 9,
         /* missionStartSite */ 0x005B7245,
-        /* cmdLineSite      */ 0x0080CA04,   // CRT startup: GetCommandLineA before WinMain
+        /* cmdLineSite      */ 0,            // plugins load at CreateWindowExA
     },
     /* modSectionVA */ 0x00D8F000,
     /* stateVA      */ 0x00D91000,
