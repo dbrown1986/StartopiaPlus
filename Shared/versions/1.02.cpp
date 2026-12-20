@@ -15,7 +15,9 @@
 //   mission descriptor A   VA 0x00A48328  (copy target, 0x10A bytes)
 //   mission init function  FUN_004D9700  (this, short id, int flag)
 //   start-with-id call     VA 0x005B7245
-//   version label format   "v%d.%02d" at 0x008B5408 (pushed at 0x005B8A99)
+//   loading-screen label   "%d.%02d" at 0x008CD280 (pushed at 0x0068647B)
+//   menu label format      "v%d.%02d" at 0x008B5408 (separate label; not the
+//                          one shown on the loading and apology screens)
 //
 // 1.02 uses the same menu code shape as 1.01, with these differences:
 //   - the builder keeps its loop index and mission count in stack slots, not
@@ -211,12 +213,12 @@ extern const VersionTargets kTargets_1_02 = {
     /* missionStructA       */ 0x00A48328,
     /* missionStructB       */ 0x00A48218,
     /* profileCapacityAddr  */ 0,            // the menu guard hook covers this
-    /* versionFmtStringVA   */ 0x008B5408,   // "v%d.%02d"
-    /* versionFmtScanStart  */ 0x005B8000,
-    /* versionFmtScanEnd    */ 0x005BA000,
+    /* versionFmtStringVA   */ 0x008CD280,   // "%d.%02d" (loading/apology slide)
+    /* versionFmtScanStart  */ 0x00686400,
+    /* versionFmtScanEnd    */ 0x00686500,
     /* textVA               */ 0x00401000,
     /* textVSize            */ 0x0048A5F1,
-    /* versionFmt           */ "v%d.%02d-StartopiaPlus",
+    /* versionFmt           */ "%d.%02d-StartopiaPlus",
     /* hooks                */ {
         /* menuEntrySite    */ 0x005C42DF,
         /* menuEntryLen     */ 5,
