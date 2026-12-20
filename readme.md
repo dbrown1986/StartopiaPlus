@@ -2,7 +2,7 @@
 
 <img width="1664" height="2496" alt="StartopiaPlusCover" src="https://github.com/user-attachments/assets/2acc1b49-8445-4be0-b274-d6fad5122632" />
 
-A comprehensive native C++ modding suite, binary patcher, plugin ecosystem, and standalone asset toolkit for Mucky Foot's 2001 sci-fi space station simulation, **Startopia** (targeting Steam `1.01.1-b3` and compatible retail/GOG builds).
+A comprehensive native C++ modding suite, binary patcher, plugin ecosystem, and standalone asset toolkit for Mucky Foot's 2001 sci-fi space station simulation, **Startopia** (targeting 1.00, 1.01, 1.01.1-b3, 1.01.1-b3_debug and 1.02).
 
 > **Note on Experimental Components:** Items marked with an asterisk (**`[*]`**) are **very early work** and may not be fully functional or complete.
 
