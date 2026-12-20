@@ -35,7 +35,8 @@ enum ControlID {
     IDC_BTN_CONVERT = 108,
     IDC_BTN_EXIT = 109,
     IDC_LBL_STATUS = 110,
-    IDC_LBL_OUTPUT = 111
+    IDC_LBL_OUTPUT = 111,
+    IDC_BTN_ABOUT = 112
 };
 
 HWND g_hEditInput = nullptr;
@@ -1116,6 +1117,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             318, 248, 92, 30, hWnd, reinterpret_cast<HMENU>(IDC_BTN_CONVERT), nullptr, nullptr);
         HWND hBtnExit = CreateWindowA("BUTTON", "Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             418, 248, 92, 30, hWnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
+        HWND hBtnAbout = CreateWindowA("BUTTON", "About", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            220, 248, 92, 30, hWnd, reinterpret_cast<HMENU>(IDC_BTN_ABOUT), nullptr, nullptr);
 
         SetCtrlFont(hLblIn);
         SetCtrlFont(g_hEditInput);
@@ -1130,6 +1133,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         SetCtrlFont(g_hLblStatus);
         SetCtrlFont(hBtnConvert);
         SetCtrlFont(hBtnExit);
+        SetCtrlFont(hBtnAbout);
         break;
     }
 
@@ -1149,6 +1153,20 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         else if (id == IDC_BTN_EXIT) {
             DestroyWindow(hWnd);
+        }
+        else if (id == IDC_BTN_ABOUT) {
+            MessageBoxA(hWnd,
+                "Startopia WAV <-> TFA Audio Converter\n"
+                "by David Brown\n\n"
+				"Version: 1.4.0\n"
+				"Release Date: 11-14-2026\n"
+				"Website: https://startopia.archeonindustries.com\n\n"
+                "Converts between WAV and TFA audio formats used in Startopia. Supports batch conversion for multiple files.\n\n"
+				"Supports: WAV to TFA and TFA to WAV conversions.\n\n"
+                "License: Freeware\n"
+                "No warranty, use at your own risk.\n\n"
+                "Fun Fact: During development, Wav2TFA found a way to greater compress TFA files. You will actually get smaller files using this utility to convert to TFA over using the games engine.",
+                "About", MB_ICONINFORMATION | MB_OK);
         }
         break;
     }

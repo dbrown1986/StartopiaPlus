@@ -41,7 +41,8 @@ enum : int {
     IDC_PROGRESS,
     IDC_STATUS,
     IDC_PATCH,
-    IDC_EXIT
+    IDC_EXIT,
+    IDC_ABOUT
 };
 
 #define WM_APP_PROGRESS (WM_APP + 1)
@@ -321,7 +322,7 @@ static void StartPatch()
     if (!g_detected) {
         MessageBoxW(g_mainWnd,
             L"This game file cannot be patched. Select a clean, supported startopia.exe.",
-            L"Startopia+ Patcher", MB_OK | MB_ICONWARNING);
+            L"Startopia+ Patcher", MB_OK | MB_ICONEXCLAMATION);
         return;
     }
 
@@ -356,6 +357,25 @@ static void StartPatch()
         return;
     }
     CloseHandle(thread);
+}
+
+// -----------------------------------------------------------------------------
+// About box
+// -----------------------------------------------------------------------------
+static void ShowAbout()
+{
+    MessageBoxW(
+        g_mainWnd,
+        L"Startopia+ Patcher\n\n"
+        L"Version: 1.6.0\n"
+        L"Released: December 19th, 2026\n"
+        L"Website: https://startopia.archeonindustries.com\n\n"
+        L"Patches a supported Startopia game executable to add custom missions, "
+        L"the plugin loader, and the Startopia+ version label.\n\n"
+        L"Supports: 1.00, 1.01, 1.01.1-b3, 1.01.1-b3_debug, 1.02.",
+        L"About Startopia+ Patcher",
+        MB_OK | MB_ICONINFORMATION
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -403,6 +423,9 @@ static void CreateControls(HWND hwnd)
         staticStyle | SS_ENDELLIPSIS, 16, 210, 588, 20, hwnd,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_STATUS)), g_instance, nullptr);
 
+    HWND aboutBtn = CreateWindowExW(0, L"BUTTON", L"About",
+        buttonStyle, 312, 246, 92, 32, hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ABOUT)), g_instance, nullptr);
     g_patchBtn = CreateWindowExW(0, L"BUTTON", L"Patch",
         buttonStyle, 416, 246, 92, 32, hwnd,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PATCH)), g_instance, nullptr);
@@ -417,7 +440,7 @@ static void CreateControls(HWND hwnd)
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
 
     HWND all[] = { title, subtitle, fileLabel, g_pathEdit, g_browseBtn, g_versionText,
-                   g_backupCheck, g_progress, g_statusText, g_patchBtn, exitBtn };
+                   g_backupCheck, g_progress, g_statusText, aboutBtn, g_patchBtn, exitBtn };
     for (HWND control : all) {
         SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
     }
@@ -456,6 +479,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 KillTimer(hwnd, TIMER_RECHECK);
                 SetTimer(hwnd, TIMER_RECHECK, 400, nullptr);
             }
+            return 0;
+        case IDC_ABOUT:
+            ShowAbout();
             return 0;
         }
         break;
