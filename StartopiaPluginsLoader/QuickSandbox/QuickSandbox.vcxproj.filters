@@ -15,16 +15,16 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="MinHook.h">
+    <ClInclude Include="..\..\Shared\MinHook.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="dllmain.cpp">
+    <ClCompile Include="QuickSandboxDLLMain.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <Library Include="libMinHook.x86.lib" />
+    <Library Include="..\..\Shared\libMinHook.x86.lib" />
   </ItemGroup>
 </Project>

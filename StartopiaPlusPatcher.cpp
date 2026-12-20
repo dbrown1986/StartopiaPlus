@@ -1,775 +1,590 @@
 #define _CRT_SECURE_NO_WARNINGS
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+// =============================================================================
+// Startopia+ Patcher - window front end
+//
+// The window does three things:
+//   1. pick a startopia.exe (File field + Browse) and detect its build
+//   2. prepare a clean base (with or without a backup, as the user chooses)
+//   3. hand the image to that build's patch in versions/ and report progress
+//
+// The patch work runs on a worker thread so the progress bar keeps moving.
+// The PE work itself is unchanged and lives in PatcherCore.cpp.
+// =============================================================================
+#include "./Shared/PatcherTypes.h"
+
 #include <windows.h>
+#include <commctrl.h>
+#include <commdlg.h>
+
 #include <cstdio>
-#include <cstdint>
-#include <vector>
+#include <cwchar>
 #include <string>
-#include <fstream>
-#include <iostream>
-#include <cstring>
+#include <vector>
 
-// ==============================================================================
-// Startopia v1.01 Verified Section Map (TimeDateStamp: 0x3B727110)
-//   .text   VA=0x00401000 VSize=0x0033AF86 RawPtr=0x00001000 RawSize=0x0033B000
-//   .rdata  VA=0x0073C000 VSize=0x00034D46 RawPtr=0x0033C000 RawSize=0x00035000
-//   .data   VA=0x00771000 VSize=0x00559EC8 RawPtr=0x00371000 RawSize=0x00049000
-//   .rsrc   VA=0x00CCB000 VSize=0x00001C18 RawPtr=0x003BA000 RawSize=0x00002000
-//   -> Appended .mod    (RX, 0x60000020): VA=0x00CCD000, Size=0x1000
-//   -> Appended .moddat (RW, 0xC0000040): VA=0x00CCE000, Size=0x3000
-// ==============================================================================
-static constexpr uint32_t EXPECTED_TIMESTAMP = 0x3B727110;
-static constexpr uint32_t EXPECTED_SIZE_OF_IMAGE = 0x008CD000;
-static constexpr uint32_t IMAGE_BASE = 0x00400000;
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "comdlg32.lib")
 
-static constexpr uint32_t MOD_SEC_VA = 0x00CCD000;
-static constexpr uint32_t MOD_SEC_SIZE = 0x00001000;
-static constexpr uint32_t MOD_DATA_VA = 0x00CCD000;
-static constexpr uint32_t MOD_CODE_VA = 0x00CCD0C0;
-
-static constexpr uint32_t MODDAT_SEC_VA = 0x00CCE000;
-static constexpr uint32_t MODDAT_SEC_SIZE = 0x00003000;
-
-// ==============================================================================
-// Structures
-// ==============================================================================
-struct ExtraMissionEntry {
-    uint8_t missionId;
-    char    title[64];
+// -----------------------------------------------------------------------------
+// Control IDs and window messages
+// -----------------------------------------------------------------------------
+enum : int {
+    IDC_PATH_EDIT = 1001,
+    IDC_BROWSE,
+    IDC_VERSION,
+    IDC_BACKUP,
+    IDC_PROGRESS,
+    IDC_STATUS,
+    IDC_PATCH,
+    IDC_EXIT
 };
 
-struct PatchRuntimeState {
-    int               extraCount;
-    int               bPluginsLoaded;
-    ExtraMissionEntry entries[85];
-    char              fileBuf[4096];
-    char              levBuf[2048];
+#define WM_APP_PROGRESS (WM_APP + 1)
+#define WM_APP_DONE     (WM_APP + 2)
+#define TIMER_RECHECK   1
+
+static HINSTANCE g_instance = nullptr;
+static HWND  g_mainWnd = nullptr;
+static HWND  g_pathEdit = nullptr;
+static HWND  g_browseBtn = nullptr;
+static HWND  g_versionText = nullptr;
+static HWND  g_backupCheck = nullptr;
+static HWND  g_progress = nullptr;
+static HWND  g_statusText = nullptr;
+static HWND  g_patchBtn = nullptr;
+static HFONT g_font = nullptr;
+static HFONT g_titleFont = nullptr;
+
+// Build detected for the file in the edit field. nullptr = none/unsupported.
+static const VersionPatch* g_detected = nullptr;
+static bool g_workerRunning = false;
+static std::string g_stageText;
+static COLORREF g_versionColour = RGB(90, 90, 90);
+
+// -----------------------------------------------------------------------------
+// Small text helpers (ANSI core API, wide window)
+// -----------------------------------------------------------------------------
+static std::string Narrow(const std::wstring& text)
+{
+    if (text.empty()) return std::string();
+    int need = WideCharToMultiByte(CP_ACP, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (need <= 1) return std::string();
+    std::string out(static_cast<size_t>(need - 1), '\0');
+    WideCharToMultiByte(CP_ACP, 0, text.c_str(), -1, &out[0], need, nullptr, nullptr);
+    return out;
+}
+
+static std::wstring Widen(const std::string& text)
+{
+    if (text.empty()) return std::wstring();
+    int need = MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, nullptr, 0);
+    if (need <= 1) return std::wstring();
+    std::wstring out(static_cast<size_t>(need - 1), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, &out[0], need);
+    return out;
+}
+
+static std::wstring GetEditText(HWND edit)
+{
+    int len = GetWindowTextLengthW(edit);
+    std::wstring text(static_cast<size_t>(len) + 1, L'\0');
+    GetWindowTextW(edit, &text[0], len + 1);
+    text.resize(static_cast<size_t>(len));
+    return text;
+}
+
+// -----------------------------------------------------------------------------
+// Build detection
+//
+// Only the PE header is read here. Nothing is written when a file is selected.
+// -----------------------------------------------------------------------------
+struct DetectResult {
+    bool isPe = false;
+    bool alreadyPatched = false;
+    const VersionPatch* version = nullptr;
+    std::string fingerprint;
 };
 
-#pragma pack(push, 1)
-struct PatchConstants {
-    // 0x00..0x13: Function pointers inside .mod
-    void(__stdcall* pBuildExtraList)();
-    const char* (__stdcall* pGetExtraTitle)(int index);
-    uint8_t(__stdcall* pGetExtraId)(int index);
-    int(__stdcall* pGetTotalCount)();
-    void(__stdcall* pEnsurePluginsLoaded)();
-
-    // 0x14..0x2B: Double-pointers to startopia.exe's verified IAT slots
-    HANDLE(WINAPI** ppCreateFileA)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
-    BOOL(WINAPI** ppReadFile)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
-    BOOL(WINAPI** ppCloseHandle)(HANDLE);
-    HMODULE(WINAPI** ppLoadLibraryA)(LPCSTR);
-    HWND(WINAPI** ppCreateWindowExA)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
-    void(__thiscall* pInitMission)(void* pStruct, short missionId, int flag);
-
-    // 0x2C..0xB7: Constants & Relative Paths
-    uint32_t addrProfilePtr;      // 0x009BE2C0
-    uint32_t addrMissionStruct1;  // 0x008EF250
-    uint32_t addrMissionStruct2;  // 0x008EF360
-    char     szLevelsTxt[24];     // "missions\\levels.txt"
-    char     szLevTxtFmt[28];     // "Text\\English\\Lev00.txt"
-    char     szTitleTag[12];      // "title01"
-    char     szPrefixMission[12]; // "Mission "
-    char     szPluginLoader[32];  // "StartopiaPluginsLoader.dll"
-    char     szVersionFmt[24];    // "%d.%02d-StartopiaPlus" (offset 0xA0 -> VA 0x00CCD0A0)
-};
-#pragma pack(pop)
-
-static_assert(sizeof(PatchConstants) <= (MOD_CODE_VA - MOD_DATA_VA), "PatchConstants exceeds 192-byte header!");
-
-// ==============================================================================
-// Alphabetical .payload$ Sub-Segments
-// ==============================================================================
-#pragma section(".payload$01", read, execute)
-#pragma section(".payload$02", read, execute)
-#pragma section(".payload$03", read, execute)
-#pragma section(".payload$04", read, execute)
-#pragma section(".payload$05", read, execute)
-#pragma section(".payload$06", read, execute)
-#pragma section(".payload$07", read, execute)
-#pragma section(".payload$08", read, execute)
-#pragma section(".payload$09", read, execute)
-#pragma section(".payload$10", read, execute)
-#pragma section(".payload$11", read, execute)
-#pragma section(".payload$12", read, execute)
-#pragma section(".payload$13", read, execute)
-#pragma section(".payload$14", read, execute)
-#pragma section(".payload$15", read, execute)
-#pragma section(".payload$16", read, execute)
-#pragma section(".payload$17", read, execute)
-#pragma section(".payload$18", read, execute)
-#pragma section(".payload$19", read, execute)
-#pragma section(".payload$20", read, execute)
-#pragma section(".payload$21", read, execute)
-#pragma section(".payload$22", read, execute)
-
-#pragma optimize("gs", on)
-#pragma auto_inline(off)
-#pragma runtime_checks("", off)
-
-#pragma code_seg(".payload$01")
-static void __stdcall Payload_EnsurePluginsLoaded()
+static DetectResult DetectBuild(const std::wstring& widePath)
 {
-    const auto* cfg = reinterpret_cast<const PatchConstants*>(MOD_DATA_VA);
-    auto* state = reinterpret_cast<PatchRuntimeState*>(MODDAT_SEC_VA);
-
-    if (!state->bPluginsLoaded) {
-        state->bPluginsLoaded = 1;
-        (*cfg->ppLoadLibraryA)(cfg->szPluginLoader);
-    }
-}
-#pragma code_seg(".payload$02")
-__declspec(naked) static void End_EnsurePluginsLoaded() { __asm { mov eax, 0x01 } }
-
-#pragma code_seg(".payload$03")
-static void __stdcall Payload_BuildExtraList()
-{
-    const auto* cfg = reinterpret_cast<const PatchConstants*>(MOD_DATA_VA);
-    auto* state = reinterpret_cast<PatchRuntimeState*>(MODDAT_SEC_VA);
-
-    if (!state->bPluginsLoaded) {
-        state->bPluginsLoaded = 1;
-        (*cfg->ppLoadLibraryA)(cfg->szPluginLoader);
+    DetectResult result;
+    std::string path = Narrow(widePath);
+    std::vector<uint8_t> image;
+    std::string err;
+    if (path.empty() || !patcher::LoadBinary(path.c_str(), image, err)) {
+        return result;
     }
 
-    state->extraCount = 0;
-
-    constexpr DWORD kShare = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    HANDLE hFile = (*cfg->ppCreateFileA)(
-        cfg->szLevelsTxt, GENERIC_READ, kShare,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
-        );
-
-    if (hFile != INVALID_HANDLE_VALUE) {
-        DWORD len = 0;
-        if ((*cfg->ppReadFile)(hFile, state->fileBuf, sizeof(state->fileBuf) - 2, &len, nullptr) && len > 0) {
-            uint8_t* raw = reinterpret_cast<uint8_t*>(state->fileBuf);
-            if (len >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
-                DWORD outIdx = 0;
-                for (DWORD j = 2; j + 1 < len; j += 2) {
-                    state->fileBuf[outIdx++] = static_cast<char>(raw[j]);
-                }
-                len = outIdx;
-            }
-            else if (len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
-                for (DWORD j = 3; j < len; ++j) {
-                    state->fileBuf[j - 3] = state->fileBuf[j];
-                }
-                len -= 3;
-            }
-            state->fileBuf[len] = '\0';
-
-            uint32_t addedMask[4] = { 0, 0, 0, 0 };
-            DWORD i = 0;
-            while (i < len && state->extraCount < 85) {
-                while (i < len && state->fileBuf[i] <= ' ') ++i;
-                if (i >= len) break;
-
-                if (state->fileBuf[i] != ';' && state->fileBuf[i] != '#' &&
-                    i + 1 < len &&
-                    state->fileBuf[i] >= '0' && state->fileBuf[i] <= '9' &&
-                    state->fileBuf[i + 1] >= '0' && state->fileBuf[i + 1] <= '9')
-                {
-                    int id = (state->fileBuf[i] - '0') * 10 + (state->fileBuf[i + 1] - '0');
-                    i += 2;
-                    uint32_t bit = 1u << (id & 31);
-
-                    if (id >= 13 && id <= 97 && !(addedMask[id >> 5] & bit)) {
-                        while (i < len && (state->fileBuf[i] == ' ' || state->fileBuf[i] == '\t' || state->fileBuf[i] == '|')) {
-                            ++i;
-                        }
-                        DWORD tStart = i;
-                        while (i < len && state->fileBuf[i] != '\r' && state->fileBuf[i] != '\n') ++i;
-                        DWORD tLen = i - tStart;
-                        while (tLen > 0 && state->fileBuf[tStart + tLen - 1] <= ' ') --tLen;
-
-                        ExtraMissionEntry& dst = state->entries[state->extraCount];
-                        dst.missionId = static_cast<uint8_t>(id);
-                        bool hasTitle = false;
-
-                        if (tLen > 0) {
-                            if (tLen > 63) tLen = 63;
-                            for (DWORD k = 0; k < tLen; ++k) dst.title[k] = state->fileBuf[tStart + k];
-                            dst.title[tLen] = '\0';
-                            hasTitle = true;
-                        }
-
-                        if (!hasTitle) {
-                            char levPath[32];
-                            for (int k = 0; k < 24; ++k) levPath[k] = cfg->szLevTxtFmt[k];
-                            levPath[16] = static_cast<char>('0' + (id / 10));
-                            levPath[17] = static_cast<char>('0' + (id % 10));
-
-                            HANDLE hLev = (*cfg->ppCreateFileA)(
-                                levPath, GENERIC_READ, kShare,
-                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
-                                );
-                            if (hLev != INVALID_HANDLE_VALUE) {
-                                DWORD levLen = 0;
-                                if ((*cfg->ppReadFile)(hLev, state->levBuf, sizeof(state->levBuf) - 1, &levLen, nullptr) && levLen > 0) {
-                                    state->levBuf[levLen] = '\0';
-                                    for (DWORD p = 0; p + 9 < levLen; ++p) {
-                                        bool match = true;
-                                        for (int m = 0; m < 7; ++m) {
-                                            if (state->levBuf[p + m] != cfg->szTitleTag[m]) {
-                                                match = false;
-                                                break;
-                                            }
-                                        }
-                                        if (match) {
-                                            DWORD q = p + 7;
-                                            while (q < levLen && state->levBuf[q] != '"' && state->levBuf[q] != '\n') ++q;
-                                            if (q < levLen && state->levBuf[q] == '"') {
-                                                ++q;
-                                                DWORD qEnd = q;
-                                                while (qEnd < levLen && state->levBuf[qEnd] != '"' && state->levBuf[qEnd] != '\r' && state->levBuf[qEnd] != '\n') {
-                                                    ++qEnd;
-                                                }
-                                                DWORD copyLen = qEnd - q;
-                                                if (copyLen > 0) {
-                                                    if (copyLen > 63) copyLen = 63;
-                                                    for (DWORD k = 0; k < copyLen; ++k) dst.title[k] = state->levBuf[q + k];
-                                                    dst.title[copyLen] = '\0';
-                                                    hasTitle = true;
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                                (*cfg->ppCloseHandle)(hLev);
-                            }
-                        }
-
-                        if (!hasTitle) {
-                            for (int k = 0; k < 8; ++k) dst.title[k] = cfg->szPrefixMission[k];
-                            dst.title[8] = static_cast<char>('0' + (id / 10));
-                            dst.title[9] = static_cast<char>('0' + (id % 10));
-                            dst.title[10] = '\0';
-                        }
-
-                        state->extraCount++;
-                        addedMask[id >> 5] |= bit;
-                    }
-                }
-                while (i < len && state->fileBuf[i] != '\n') ++i;
-            }
-        }
-        (*cfg->ppCloseHandle)(hFile);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image.data());
+    if (image.size() < sizeof(IMAGE_DOS_HEADER) || dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS32) > image.size()) {
+        return result;
     }
-
-    uint8_t* pProfile = *reinterpret_cast<uint8_t**>(cfg->addrProfilePtr);
-    if (pProfile) {
-        uint8_t newCap = static_cast<uint8_t>(9 + state->extraCount);
-        if (pProfile[9] < newCap) {
-            pProfile[9] = newCap;
-        }
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(image.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return result;
     }
-}
-#pragma code_seg(".payload$04")
-__declspec(naked) static void End_BuildExtraList() { __asm { mov eax, 0x02 } }
+    result.isPe = true;
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "TimeDateStamp 0x%08X, SizeOfImage 0x%08X",
+        static_cast<unsigned>(nt->FileHeader.TimeDateStamp),
+        static_cast<unsigned>(nt->OptionalHeader.SizeOfImage));
+    result.fingerprint = buf;
 
-#pragma code_seg(".payload$05")
-static const char* __stdcall Payload_GetExtraTitle(int index)
-{
-    auto* state = reinterpret_cast<PatchRuntimeState*>(MODDAT_SEC_VA);
-    int extraIdx = index - 10;
-    if (extraIdx >= 0 && extraIdx < state->extraCount) {
-        return state->entries[extraIdx].title;
+    result.version = patcher::FindVersion(image);
+    if (!result.version) {
+        result.alreadyPatched = patcher::IsAlreadyPatched(image);
     }
-    return "";
-}
-#pragma code_seg(".payload$06")
-__declspec(naked) static void End_GetExtraTitle() { __asm { mov eax, 0x03 } }
-
-#pragma code_seg(".payload$07")
-static uint8_t __stdcall Payload_GetExtraId(int index)
-{
-    auto* state = reinterpret_cast<PatchRuntimeState*>(MODDAT_SEC_VA);
-    int extraIdx = index - 10;
-    if (extraIdx >= 0 && extraIdx < state->extraCount) {
-        return state->entries[extraIdx].missionId;
-    }
-    return 13;
-}
-#pragma code_seg(".payload$08")
-__declspec(naked) static void End_GetExtraId() { __asm { mov eax, 0x04 } }
-
-#pragma code_seg(".payload$09")
-static int __stdcall Payload_GetTotalCount()
-{
-    auto* state = reinterpret_cast<PatchRuntimeState*>(MODDAT_SEC_VA);
-    return 10 + state->extraCount;
-}
-#pragma code_seg(".payload$10")
-__declspec(naked) static void End_GetTotalCount() { __asm { mov eax, 0x05 } }
-
-#pragma code_seg(".payload$11")
-static void __fastcall Payload_SyncMissionStart(void* pStruct, void* /*edx*/, short missionId, int flag)
-{
-    const auto* cfg = reinterpret_cast<const PatchConstants*>(MOD_DATA_VA);
-    auto* state = reinterpret_cast<PatchRuntimeState*>(MODDAT_SEC_VA);
-
-    if (!state->bPluginsLoaded) {
-        state->bPluginsLoaded = 1;
-        (*cfg->ppLoadLibraryA)(cfg->szPluginLoader);
-    }
-
-    cfg->pInitMission(pStruct, missionId, flag);
-
-    if (reinterpret_cast<uintptr_t>(pStruct) == cfg->addrMissionStruct1 &&
-        missionId >= 13 && missionId <= 97)
-    {
-        auto* src = reinterpret_cast<uint8_t*>(cfg->addrMissionStruct1);
-        auto* dst = reinterpret_cast<uint8_t*>(cfg->addrMissionStruct2);
-        for (int i = 0; i < 0x10A; ++i) dst[i] = src[i];
-    }
-}
-#pragma code_seg(".payload$12")
-__declspec(naked) static void End_SyncMissionStart() { __asm { mov eax, 0x06 } }
-
-// ==============================================================================
-// Byte-Exact Naked Trampolines
-// ==============================================================================
-
-#pragma code_seg(".payload$13")
-__declspec(naked) static void Trampoline_MenuEntry()
-{
-    __asm {
-        pushad
-        mov eax, ds: [0x00CCD000]
-        call eax
-        popad
-        mov esi, eax
-        mov eax, ds : [0x009BE2C0]
-        push 0x00594154
-        ret
-    }
-}
-#pragma code_seg(".payload$14")
-__declspec(naked) static void End_MenuEntry() { __asm { mov eax, 0x07 } }
-
-#pragma code_seg(".payload$15")
-__declspec(naked) static void Trampoline_GetTitle()
-{
-    __asm {
-        cmp esi, 0x0A
-        jge extra_title
-        mov eax, 0x00504F10
-        call eax
-        push 0x00594295
-        ret
-        extra_title :
-        push ecx
-            push edx
-            push esi
-            mov eax, ds : [0x00CCD004]
-            call eax
-            pop edx
-            pop ecx
-            push 0x00594295
-            ret
-    }
-}
-#pragma code_seg(".payload$16")
-__declspec(naked) static void End_GetTitle() { __asm { mov eax, 0x08 } }
-
-#pragma code_seg(".payload$17")
-__declspec(naked) static void Trampoline_GetFolderId()
-{
-    __asm {
-        cmp esi, 0x0A
-        jge extra_id
-        mov cl, byte ptr[esi + 0x0079CEA0]
-        push 0x0059430A
-        ret
-        extra_id :
-        push eax
-            push edx
-            push esi
-            mov eax, ds : [0x00CCD008]
-            call eax
-            mov cl, al
-            pop edx
-            pop eax
-            push 0x0059430A
-            ret
-    }
-}
-#pragma code_seg(".payload$18")
-__declspec(naked) static void End_GetFolderId() { __asm { mov eax, 0x09 } }
-
-#pragma code_seg(".payload$19")
-__declspec(naked) static void Trampoline_LoopBound()
-{
-    __asm {
-        push ecx
-        push edx
-        mov eax, ds: [0x00CCD00C]
-        call eax
-        pop edx
-        pop ecx
-        cmp esi, eax
-        mov[ebp - 0x10], esi
-        mov[ebp - 0x14], ecx
-        push 0x00594341
-        ret
-    }
-}
-#pragma code_seg(".payload$20")
-__declspec(naked) static void End_LoopBound() { __asm { mov eax, 0x0A } }
-
-// Replaces 6-byte indirect call: FF 15 <iatCreateWindowExA>
-// Loads StartopiaPluginsLoader.dll immediately before CreateWindowExA creates the game window,
-// then tail-jumps to the real CreateWindowExA via cfg->ppCreateWindowExA (offset 0x24 in PatchConstants).
-#pragma code_seg(".payload$21")
-__declspec(naked) static void Trampoline_CreateWindowExA()
-{
-    __asm {
-        pushad
-        mov eax, ds: [0x00CCD010]    // cfg->pEnsurePluginsLoaded
-        call eax
-        popad
-        mov eax, ds : [0x00CCD024]    // cfg->ppCreateWindowExA (points to startopia.exe IAT slot)
-        jmp dword ptr[eax]         // tail-call user32!CreateWindowExA with caller's exact stack & return addr
-    }
-}
-#pragma code_seg(".payload$22")
-__declspec(naked) static void End_CreateWindowExA() { __asm { mov eax, 0x0B } }
-
-#pragma runtime_checks("", restore)
-#pragma auto_inline(on)
-#pragma optimize("", on)
-#pragma code_seg()
-
-// ==============================================================================
-// PE Helper Functions
-// ==============================================================================
-static int RvaToRawOffset(const std::vector<uint8_t>& pe, uint32_t rva)
-{
-    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(pe.data());
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(pe.data() + dos->e_lfanew);
-    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
-
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
-        uint32_t span = (sec[i].Misc.VirtualSize > sec[i].SizeOfRawData)
-            ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
-        if (rva >= sec[i].VirtualAddress && rva < sec[i].VirtualAddress + span) {
-            return static_cast<int>(rva - sec[i].VirtualAddress + sec[i].PointerToRawData);
-        }
-    }
-    return -1;
+    return result;
 }
 
-static uint32_t ResolveImportIAT(const std::vector<uint8_t>& pe, const char* targetFunc)
+static void RefreshVersion()
 {
-    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(pe.data());
-    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(pe.data() + dos->e_lfanew);
-    uint32_t impRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    std::wstring path = GetEditText(g_pathEdit);
+    g_detected = nullptr;
+    g_versionColour = RGB(90, 90, 90);
 
-    int impRaw = RvaToRawOffset(pe, impRva);
-    if (impRaw < 0) return 0;
+    std::wstring line;
+    bool canPatch = false;
 
-    const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(pe.data() + impRaw);
-    while (desc->Name != 0 || desc->FirstThunk != 0) {
-        uint32_t lookupRva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
-        int lookupRaw = RvaToRawOffset(pe, lookupRva);
-        if (lookupRaw >= 0) {
-            const auto* thunk = reinterpret_cast<const uint32_t*>(pe.data() + lookupRaw);
-            for (uint32_t idx = 0; thunk[idx] != 0; ++idx) {
-                if ((thunk[idx] & 0x80000000) == 0) {
-                    int hintRaw = RvaToRawOffset(pe, thunk[idx]);
-                    if (hintRaw >= 0) {
-                        const char* fnName = reinterpret_cast<const char*>(pe.data() + hintRaw + 2);
-                        if (std::strcmp(fnName, targetFunc) == 0) {
-                            return nt->OptionalHeader.ImageBase + desc->FirstThunk + (idx * 4);
-                        }
-                    }
-                }
-            }
-        }
-        ++desc;
-    }
-    return 0;
-}
-
-static uintptr_t UnwrapJumpThunk(const void* fnPtr)
-{
-    const auto* p = reinterpret_cast<const uint8_t*>(fnPtr);
-    if (p[0] == 0xE9) {
-        int32_t rel = *reinterpret_cast<const int32_t*>(p + 1);
-        return reinterpret_cast<uintptr_t>(p + 5 + rel);
-    }
-    return reinterpret_cast<uintptr_t>(p);
-}
-
-static void WriteJmpHook(std::vector<uint8_t>& pe, uint32_t siteVA, uint32_t targetVA, size_t patchLen)
-{
-    int raw = RvaToRawOffset(pe, siteVA - IMAGE_BASE);
-    std::memset(pe.data() + raw, 0x90, patchLen);
-    pe[raw] = 0xE9;
-    *reinterpret_cast<int32_t*>(pe.data() + raw + 1) = static_cast<int32_t>(targetVA - (siteVA + 5));
-}
-
-static int RedirectStartupVersionFormat(std::vector<uint8_t>& pe, uint32_t newFmtVA)
-{
-    // In startopia.exe v1.01, the startup loading & apology.tga renderer (around 0x00645320)
-    // formats the lower-left version label via FUN_006ac8b0(..., s__d__02d_007aa254, (uint)DAT_00a0f32a).
-    static constexpr uint32_t STOCK_VERSION_FMT_VA = 0x007AA254;
-
-    int textRaw = RvaToRawOffset(pe, 0x00001000);
-    size_t textSize = 0x0033AF86;
-    int patchedCount = 0;
-
-    // Restrict scan to the startup/apology screen renderer function range (0x00644000..0x00646000)
-    // so other "%d.%02d" uses (e.g. timers/scores) are untouched.
-    size_t scanStart = 0x00644000 - (IMAGE_BASE + 0x00001000);
-    size_t scanEnd = 0x00646000 - (IMAGE_BASE + 0x00001000);
-    if (scanEnd > textSize) scanEnd = textSize;
-
-    for (size_t off = scanStart; off + 5 <= scanEnd; ++off) {
-        uint8_t* p = pe.data() + textRaw + off;
-        if (p[0] == 0x68 && *reinterpret_cast<uint32_t*>(p + 1) == STOCK_VERSION_FMT_VA) {
-            uint32_t siteVA = IMAGE_BASE + 0x00001000 + static_cast<uint32_t>(off);
-            *reinterpret_cast<uint32_t*>(p + 1) = newFmtVA;
-            patchedCount++;
-            std::printf("[OK] Redirected startup version format PUSH 0x%08X at 0x%08X -> 0x%08X\n",
-                STOCK_VERSION_FMT_VA, siteVA, newFmtVA);
-        }
-    }
-
-    return patchedCount;
-}
-
-// ==============================================================================
-// Main Patcher Entry Point
-// ==============================================================================
-int main(int argc, char* argv[])
-{
-    std::string exePath = (argc > 1) ? argv[1] : "startopia.exe";
-    std::string bakPath = exePath + ".bak";
-
-    std::ifstream testBak(bakPath, std::ios::binary);
-    if (!testBak.good()) {
-        testBak.close();
-        if (!CopyFileA(exePath.c_str(), bakPath.c_str(), FALSE)) {
-            std::cerr << "[ERROR] Could not open " << exePath << " to create backup.\n";
-            return 1;
-        }
-        std::cout << "[OK] Created clean backup: " << bakPath << "\n";
+    if (path.empty()) {
+        line = L"Version: no game file selected.";
     }
     else {
-        testBak.close();
-        std::cout << "[INFO] Restoring clean base from: " << bakPath << "\n";
-    }
-
-    std::ifstream inFile(bakPath, std::ios::binary | std::ios::ate);
-    if (!inFile) {
-        std::cerr << "[ERROR] Failed to read " << bakPath << "\n";
-        return 1;
-    }
-    size_t fileSize = static_cast<size_t>(inFile.tellg());
-    inFile.seekg(0, std::ios::beg);
-    std::vector<uint8_t> pe(fileSize);
-    inFile.read(reinterpret_cast<char*>(pe.data()), fileSize);
-    inFile.close();
-
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(pe.data());
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(pe.data() + dos->e_lfanew);
-    if (nt->FileHeader.TimeDateStamp != EXPECTED_TIMESTAMP ||
-        nt->OptionalHeader.SizeOfImage != EXPECTED_SIZE_OF_IMAGE)
-    {
-        std::cerr << "[ERROR] PE fingerprint mismatch! Expected Startopia v1.01 (0x3B727110).\n";
-        return 1;
-    }
-
-    struct FnSpan { uintptr_t start; uintptr_t end; size_t size; };
-    auto getSpan = [](const void* fnStart, const void* fnEnd) -> FnSpan {
-        uintptr_t s = UnwrapJumpThunk(fnStart);
-        uintptr_t e = UnwrapJumpThunk(fnEnd);
-        return { s, e, (e > s) ? static_cast<size_t>(e - s) : 0 };
-        };
-
-    FnSpan spInit = getSpan(&Payload_EnsurePluginsLoaded, &End_EnsurePluginsLoaded);
-    FnSpan spBuild = getSpan(&Payload_BuildExtraList, &End_BuildExtraList);
-    FnSpan spTitle = getSpan(&Payload_GetExtraTitle, &End_GetExtraTitle);
-    FnSpan spId = getSpan(&Payload_GetExtraId, &End_GetExtraId);
-    FnSpan spCount = getSpan(&Payload_GetTotalCount, &End_GetTotalCount);
-    FnSpan spSync = getSpan(&Payload_SyncMissionStart, &End_SyncMissionStart);
-    FnSpan spTrEntry = getSpan(&Trampoline_MenuEntry, &End_MenuEntry);
-    FnSpan spTrTitle = getSpan(&Trampoline_GetTitle, &End_GetTitle);
-    FnSpan spTrId = getSpan(&Trampoline_GetFolderId, &End_GetFolderId);
-    FnSpan spTrBound = getSpan(&Trampoline_LoopBound, &End_LoopBound);
-    FnSpan spTrWin = getSpan(&Trampoline_CreateWindowExA, &End_CreateWindowExA);
-
-    bool strictlyOrdered =
-        (spInit.end <= spBuild.start) &&
-        (spBuild.end <= spTitle.start) &&
-        (spTitle.end <= spId.start) &&
-        (spId.end <= spCount.start) &&
-        (spCount.end <= spSync.start) &&
-        (spSync.end <= spTrEntry.start) &&
-        (spTrEntry.end <= spTrTitle.start) &&
-        (spTrTitle.end <= spTrId.start) &&
-        (spTrId.end <= spTrBound.start) &&
-        (spTrBound.end <= spTrWin.start);
-
-    size_t totalSize = spInit.size + spBuild.size + spTitle.size + spId.size + spCount.size + spSync.size +
-        spTrEntry.size + spTrTitle.size + spTrId.size + spTrBound.size + spTrWin.size;
-
-    if (!strictlyOrdered || !spInit.size || !spBuild.size || !spTitle.size || !spId.size || !spCount.size ||
-        !spSync.size || !spTrEntry.size || !spTrTitle.size || !spTrId.size || !spTrBound.size || !spTrWin.size ||
-        totalSize > (MOD_SEC_SIZE - 0xC0))
-    {
-        std::cerr << "[ERROR] Sub-segment ordering/ICF check failed!\n";
-        return 1;
-    }
-
-    WORD numSections = nt->FileHeader.NumberOfSections;
-    IMAGE_SECTION_HEADER* secTable = IMAGE_FIRST_SECTION(nt);
-    const IMAGE_SECTION_HEADER& lastSec = secTable[numSections - 1];
-
-    uint32_t modRawOffset = lastSec.PointerToRawData + lastSec.SizeOfRawData;
-    uint32_t moddatRawOffset = modRawOffset + MOD_SEC_SIZE;
-
-    uintptr_t headerEndOffset = reinterpret_cast<uint8_t*>(&secTable[numSections + 2]) - pe.data();
-    if (headerEndOffset > secTable[0].PointerToRawData) {
-        std::cerr << "[ERROR] Not enough PE header slack for 2 new section headers.\n";
-        return 1;
-    }
-
-    IMAGE_SECTION_HEADER secMod{};
-    std::memcpy(secMod.Name, ".mod\0\0\0\0", 8);
-    secMod.Misc.VirtualSize = MOD_SEC_SIZE;
-    secMod.VirtualAddress = MOD_SEC_VA - IMAGE_BASE;
-    secMod.SizeOfRawData = MOD_SEC_SIZE;
-    secMod.PointerToRawData = modRawOffset;
-    secMod.Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
-
-    IMAGE_SECTION_HEADER secModDat{};
-    std::memcpy(secModDat.Name, ".moddat\0", 8);
-    secModDat.Misc.VirtualSize = MODDAT_SEC_SIZE;
-    secModDat.VirtualAddress = MODDAT_SEC_VA - IMAGE_BASE;
-    secModDat.SizeOfRawData = MODDAT_SEC_SIZE;
-    secModDat.PointerToRawData = moddatRawOffset;
-    secModDat.Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
-
-    secTable[numSections] = secMod;
-    secTable[numSections + 1] = secModDat;
-    nt->FileHeader.NumberOfSections = numSections + 2;
-    nt->OptionalHeader.SizeOfImage += (MOD_SEC_SIZE + MODDAT_SEC_SIZE);
-
-    if (pe.size() < moddatRawOffset + MODDAT_SEC_SIZE) {
-        pe.resize(moddatRawOffset + MODDAT_SEC_SIZE, 0x00);
-    }
-
-    uint8_t* dst = pe.data() + modRawOffset + (MOD_CODE_VA - MOD_DATA_VA);
-    uint32_t curVA = MOD_CODE_VA;
-
-    auto emit = [&](const FnSpan& sp) -> uint32_t {
-        uint32_t va = curVA;
-        std::memcpy(dst, reinterpret_cast<const void*>(sp.start), sp.size);
-        dst += sp.size;
-        curVA += static_cast<uint32_t>(sp.size);
-        return va;
-        };
-
-    uint32_t vaInit = emit(spInit);
-    uint32_t vaBuild = emit(spBuild);
-    uint32_t vaTitle = emit(spTitle);
-    uint32_t vaId = emit(spId);
-    uint32_t vaCount = emit(spCount);
-    uint32_t vaSync = emit(spSync);
-    uint32_t vaTrEntry = emit(spTrEntry);
-    uint32_t vaTrTitle = emit(spTrTitle);
-    uint32_t vaTrId = emit(spTrId);
-    uint32_t vaTrBound = emit(spTrBound);
-    uint32_t vaTrWin = emit(spTrWin);
-
-    auto* cfg = reinterpret_cast<PatchConstants*>(pe.data() + modRawOffset);
-    uintptr_t iatCreateFileA = ResolveImportIAT(pe, "CreateFileA");
-    uintptr_t iatReadFile = ResolveImportIAT(pe, "ReadFile");
-    uintptr_t iatCloseHandle = ResolveImportIAT(pe, "CloseHandle");
-    uintptr_t iatLoadLibraryA = ResolveImportIAT(pe, "LoadLibraryA");
-    uintptr_t iatCreateWindowExA = ResolveImportIAT(pe, "CreateWindowExA");
-
-    if (!iatCreateFileA || !iatReadFile || !iatCloseHandle || !iatLoadLibraryA || !iatCreateWindowExA) {
-        std::cerr << "[ERROR] Failed to resolve Win32 imports in IAT.\n";
-        return 1;
-    }
-
-    *reinterpret_cast<uint32_t*>(&cfg->pBuildExtraList) = vaBuild;
-    *reinterpret_cast<uint32_t*>(&cfg->pGetExtraTitle) = vaTitle;
-    *reinterpret_cast<uint32_t*>(&cfg->pGetExtraId) = vaId;
-    *reinterpret_cast<uint32_t*>(&cfg->pGetTotalCount) = vaCount;
-    *reinterpret_cast<uint32_t*>(&cfg->pEnsurePluginsLoaded) = vaInit;
-
-    *reinterpret_cast<uintptr_t*>(&cfg->ppCreateFileA) = iatCreateFileA;
-    *reinterpret_cast<uintptr_t*>(&cfg->ppReadFile) = iatReadFile;
-    *reinterpret_cast<uintptr_t*>(&cfg->ppCloseHandle) = iatCloseHandle;
-    *reinterpret_cast<uintptr_t*>(&cfg->ppLoadLibraryA) = iatLoadLibraryA;
-    *reinterpret_cast<uintptr_t*>(&cfg->ppCreateWindowExA) = iatCreateWindowExA;
-    *reinterpret_cast<uintptr_t*>(&cfg->pInitMission) = 0x004BC160;
-
-    cfg->addrProfilePtr = 0x009BE2C0;
-    cfg->addrMissionStruct1 = 0x008EF250;
-    cfg->addrMissionStruct2 = 0x008EF360;
-    std::strcpy(cfg->szLevelsTxt, "missions\\levels.txt");
-    std::strcpy(cfg->szLevTxtFmt, "Text\\English\\Lev00.txt");
-    std::strcpy(cfg->szTitleTag, "title01");
-    std::strcpy(cfg->szPrefixMission, "Mission ");
-    std::strcpy(cfg->szPluginLoader, "StartopiaPluginsLoader.dll");
-    std::strcpy(cfg->szVersionFmt, "%d.%02d-StartopiaPlus");
-
-    // Redirect "%d.%02d" format string on startup loading & apology.tga screens
-    uint32_t vaVersionFmt = MOD_DATA_VA + static_cast<uint32_t>(offsetof(PatchConstants, szVersionFmt));
-    if (RedirectStartupVersionFormat(pe, vaVersionFmt) == 0) {
-        std::cerr << "[WARN] Could not locate startup version format PUSH 0x007AA254 in 0x00644000..0x00646000.\n";
-    }
-
-    // Scan .text section for every 6-byte indirect call: FF 15 <iatCreateWindowExA>
-    // and redirect it to CALL vaTrWin (E8 <rel32> 90) so StartopiaPluginsLoader.dll loads
-    // right before CreateWindowExA opens the game window!
-    int textRaw = RvaToRawOffset(pe, 0x00001000);
-    size_t textSize = 0x0033AF86;
-    int patchedWindowCalls = 0;
-
-    for (size_t off = 0; off + 6 <= textSize; ++off) {
-        uint8_t* p = pe.data() + textRaw + off;
-        if (p[0] == 0xFF && p[1] == 0x15) {
-            uint32_t targetSlot = *reinterpret_cast<uint32_t*>(p + 2);
-            if (targetSlot == static_cast<uint32_t>(iatCreateWindowExA)) {
-                uint32_t callSiteVA = IMAGE_BASE + 0x00001000 + static_cast<uint32_t>(off);
-                p[0] = 0xE8; // CALL rel32
-                *reinterpret_cast<int32_t*>(p + 1) = static_cast<int32_t>(vaTrWin - (callSiteVA + 5));
-                p[5] = 0x90; // NOP
-                patchedWindowCalls++;
+        DetectResult d = DetectBuild(path);
+        if (!d.isPe) {
+            line = L"Version: not a Windows game file (no valid PE header).";
+            g_versionColour = RGB(160, 0, 0);
+        }
+        else if (d.alreadyPatched) {
+            line = L"Version: this file is already patched (it has .mod sections). Restore the original startopia.exe.";
+            g_versionColour = RGB(160, 90, 0);
+        }
+        else if (!d.version) {
+            line = L"Version: unsupported game build. The PE header does not match a known Startopia build (";
+            line += Widen(d.fingerprint);
+            line += L").";
+            g_versionColour = RGB(160, 0, 0);
+        }
+        else if (d.version->status != VersionStatus::Supported) {
+            line = L"Version: Startopia ";
+            line += Widen(d.version->name);
+            line += L" is recognized, but it is not patchable yet";
+            if (d.version->note) {
+                line += L" (";
+                line += Widen(d.version->note);
+                line += L")";
             }
+            line += L".";
+            g_versionColour = RGB(160, 90, 0);
+        }
+        else {
+            g_detected = d.version;
+            canPatch = true;
+            line = L"Version: Startopia ";
+            line += Widen(d.version->name);
+            line += L" - PE header matches. Ready to patch.";
+            g_versionColour = RGB(0, 110, 0);
         }
     }
 
-    if (patchedWindowCalls == 0) {
-        std::cerr << "[ERROR] Could not locate any CreateWindowExA call sites in .text!\n";
+    SetWindowTextW(g_versionText, line.c_str());
+    InvalidateRect(g_versionText, nullptr, TRUE);
+    EnableWindow(g_patchBtn, canPatch && !g_workerRunning);
+}
+
+// -----------------------------------------------------------------------------
+// Browse
+// -----------------------------------------------------------------------------
+static void BrowseForExe()
+{
+    wchar_t fileBuf[MAX_PATH] = L"";
+    std::wstring current = GetEditText(g_pathEdit);
+    if (current.size() < MAX_PATH) {
+        std::wmemcpy(fileBuf, current.c_str(), current.size() + 1);
+    }
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_mainWnd;
+    ofn.hInstance = g_instance;
+    ofn.lpstrFilter =
+        L"Startopia game (startopia.exe)\0*.exe\0All files\0*.*\0\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Select startopia.exe";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    SetWindowTextW(g_pathEdit, fileBuf);
+    RefreshVersion();
+    SetWindowTextW(g_statusText, L"");
+}
+
+// -----------------------------------------------------------------------------
+// Patch worker
+// -----------------------------------------------------------------------------
+struct PatchJob {
+    HWND hwnd;
+    std::string path;
+    bool backup;
+};
+
+static void ProgressSink(int percent, const char* stage)
+{
+    if (stage) g_stageText = stage;
+    if (g_mainWnd) PostMessageW(g_mainWnd, WM_APP_PROGRESS, static_cast<WPARAM>(percent), 0);
+}
+
+static DWORD WINAPI PatchThread(LPVOID param)
+{
+    PatchJob* job = static_cast<PatchJob*>(param);
+    std::string err;
+    std::string bakPath = job->path + ".bak";
+    std::vector<uint8_t> image;
+    const VersionPatch* version = nullptr;
+    bool ok = true;
+
+    if (job->backup) {
+        if (!patcher::PrepareBase(job->path.c_str(), bakPath.c_str(), err)) {
+            ok = false;
+        }
+        if (ok && !patcher::LoadBinary(bakPath.c_str(), image, err)) {
+            ok = false;
+        }
+    }
+    else {
+        if (!patcher::LoadBinary(job->path.c_str(), image, err)) {
+            ok = false;
+        }
+    }
+
+    if (ok && patcher::IsAlreadyPatched(image)) {
+        err = "[ERROR] This game file is already patched. Restore the original startopia.exe first.\n";
+        ok = false;
+    }
+
+    if (ok) {
+        version = patcher::FindVersion(image);
+        if (!version) {
+            err = "[ERROR] Unsupported game build. The PE header does not match a known Startopia build.\n";
+            ok = false;
+        }
+        else if (version->status != VersionStatus::Supported) {
+            err = std::string("[ERROR] Startopia ") + version->name +
+                " is recognized but not patchable yet.\n";
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        ok = patcher::ApplyVersionPatch(*version, image, job->path.c_str(), err);
+    }
+
+    std::wstring* message = new std::wstring();
+    if (ok) {
+        *message = L"Startopia+ is installed in this game file.\n\n"
+                   L"Start startopia.exe to play. Custom missions come from missions\\levels.txt.";
+    }
+    else {
+        std::string detail = err;
+        while (!detail.empty() && (detail.back() == '\n' || detail.back() == '\r')) detail.pop_back();
+        if (detail.empty()) detail = "[ERROR] The patch failed and nothing was written.";
+        *message = Widen(detail) +
+            L"\n\nThe game file was not patched.";
+    }
+
+    PostMessageW(job->hwnd, WM_APP_DONE, ok ? 1 : 0, reinterpret_cast<LPARAM>(message));
+    delete job;
+    return 0;
+}
+
+static void StartPatch()
+{
+    if (g_workerRunning) return;
+
+    std::wstring path = GetEditText(g_pathEdit);
+    if (path.empty()) {
+        MessageBoxW(g_mainWnd, L"Select your startopia.exe first.", L"Startopia+ Patcher",
+            MB_OK | MB_ICONINFORMATION);
+        RefreshVersion();
+        return;
+    }
+    // Check the file again: the field may have been typed or pasted into.
+    RefreshVersion();
+    if (!g_detected) {
+        MessageBoxW(g_mainWnd,
+            L"This game file cannot be patched. Select a clean, supported startopia.exe.",
+            L"Startopia+ Patcher", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    // The game must not be running while its exe is written.
+    g_workerRunning = true;
+    EnableWindow(g_pathEdit, FALSE);
+    EnableWindow(g_browseBtn, FALSE);
+    EnableWindow(g_backupCheck, FALSE);
+    EnableWindow(g_patchBtn, FALSE);
+    SendMessageW(g_progress, PBM_SETPOS, 0, 0);
+    SetWindowTextW(g_statusText, L"Starting...");
+
+    PatchJob* job = new PatchJob();
+    job->hwnd = g_mainWnd;
+    job->path = Narrow(path);
+    job->backup = (SendMessageW(g_backupCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+    g_stageText.clear();
+    patcher::SetProgressCallback(ProgressSink);
+    HANDLE thread = CreateThread(nullptr, 0, PatchThread, job, 0, nullptr);
+    if (!thread) {
+        patcher::SetProgressCallback(nullptr);
+        delete job;
+        g_workerRunning = false;
+        EnableWindow(g_pathEdit, TRUE);
+        EnableWindow(g_browseBtn, TRUE);
+        EnableWindow(g_backupCheck, TRUE);
+        EnableWindow(g_patchBtn, TRUE);
+        SetWindowTextW(g_statusText, L"Could not start the patch.");
+        MessageBoxW(g_mainWnd, L"Could not start the patch thread.", L"Startopia+ Patcher",
+            MB_OK | MB_ICONERROR);
+        return;
+    }
+    CloseHandle(thread);
+}
+
+// -----------------------------------------------------------------------------
+// Window procedure
+// -----------------------------------------------------------------------------
+static void CreateControls(HWND hwnd)
+{
+    const DWORD staticStyle = WS_CHILD | WS_VISIBLE;
+    const DWORD editStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL;
+    const DWORD buttonStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON;
+
+    HWND title = CreateWindowExW(0, L"STATIC", L"Startopia+ Patcher",
+        staticStyle, 16, 14, 588, 26, hwnd, nullptr, g_instance, nullptr);
+    HWND subtitle = CreateWindowExW(0, L"STATIC",
+        L"Adds custom missions, the plugin loader and the Startopia+ version label to the game.",
+        staticStyle | SS_ENDELLIPSIS, 16, 42, 588, 18, hwnd, nullptr, g_instance, nullptr);
+
+    HWND fileLabel = CreateWindowExW(0, L"STATIC", L"Game file (startopia.exe):",
+        staticStyle, 16, 72, 300, 18, hwnd, nullptr, g_instance, nullptr);
+    g_pathEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        editStyle, 16, 92, 500, 26, hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PATH_EDIT)), g_instance, nullptr);
+    g_browseBtn = CreateWindowExW(0, L"BUTTON", L"Browse...",
+        buttonStyle, 526, 92, 78, 26, hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BROWSE)), g_instance, nullptr);
+
+    g_versionText = CreateWindowExW(0, L"STATIC", L"Version: no game file selected.",
+        staticStyle | SS_ENDELLIPSIS, 16, 128, 588, 20, hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_VERSION)), g_instance, nullptr);
+
+    g_backupCheck = CreateWindowExW(0, L"BUTTON",
+        L"Create a backup of the original game file (recommended)",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
+        16, 154, 588, 22, hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BACKUP)), g_instance, nullptr);
+    SendMessageW(g_backupCheck, BM_SETCHECK, BST_CHECKED, 0);
+
+    g_progress = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
+        WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 16, 182, 588, 20, hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROGRESS)), g_instance, nullptr);
+    SendMessageW(g_progress, PBM_SETRANGE32, 0, 100);
+    SendMessageW(g_progress, PBM_SETPOS, 0, 0);
+
+    g_statusText = CreateWindowExW(0, L"STATIC", L"",
+        staticStyle | SS_ENDELLIPSIS, 16, 210, 588, 20, hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_STATUS)), g_instance, nullptr);
+
+    g_patchBtn = CreateWindowExW(0, L"BUTTON", L"Patch",
+        buttonStyle, 416, 246, 92, 32, hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PATCH)), g_instance, nullptr);
+    HWND exitBtn = CreateWindowExW(0, L"BUTTON", L"Exit",
+        buttonStyle, 520, 246, 84, 32, hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EXIT)), g_instance, nullptr);
+    EnableWindow(g_patchBtn, FALSE);
+
+    g_font = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    g_titleFont = CreateFontW(-19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+
+    HWND all[] = { title, subtitle, fileLabel, g_pathEdit, g_browseBtn, g_versionText,
+                   g_backupCheck, g_progress, g_statusText, g_patchBtn, exitBtn };
+    for (HWND control : all) {
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
+    }
+    SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_titleFont), TRUE);
+}
+
+static void EnableIdleControls(bool enabled)
+{
+    EnableWindow(g_pathEdit, enabled);
+    EnableWindow(g_browseBtn, enabled);
+    EnableWindow(g_backupCheck, enabled);
+    EnableWindow(g_patchBtn, enabled && g_detected != nullptr);
+}
+
+static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+    case WM_CREATE:
+        CreateControls(hwnd);
+        return 0;
+
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDC_BROWSE:
+            BrowseForExe();
+            return 0;
+        case IDC_PATCH:
+            StartPatch();
+            return 0;
+        case IDC_EXIT:
+            DestroyWindow(hwnd);
+            return 0;
+        case IDC_PATH_EDIT:
+            if (HIWORD(wParam) == EN_CHANGE && !g_workerRunning) {
+                // Check the path once the user stops typing, not on every key.
+                KillTimer(hwnd, TIMER_RECHECK);
+                SetTimer(hwnd, TIMER_RECHECK, 400, nullptr);
+            }
+            return 0;
+        }
+        break;
+
+    case WM_TIMER:
+        if (wParam == TIMER_RECHECK) {
+            KillTimer(hwnd, TIMER_RECHECK);
+            if (!g_workerRunning) RefreshVersion();
+            return 0;
+        }
+        break;
+
+    case WM_CTLCOLORSTATIC:
+        if (reinterpret_cast<HWND>(lParam) == g_versionText) {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, g_versionColour);
+            SetBkMode(dc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+        }
+        break;
+
+    case WM_APP_PROGRESS:
+        SendMessageW(g_progress, PBM_SETPOS, wParam, 0);
+        if (!g_stageText.empty()) {
+            SetWindowTextW(g_statusText, Widen(g_stageText).c_str());
+        }
+        return 0;
+
+    case WM_APP_DONE: {
+        std::wstring* message = reinterpret_cast<std::wstring*>(lParam);
+        bool ok = (wParam == 1);
+        patcher::SetProgressCallback(nullptr);
+        g_workerRunning = false;
+        EnableIdleControls(true);
+        SendMessageW(g_progress, PBM_SETPOS, ok ? 100 : 0, 0);
+        SetWindowTextW(g_statusText, ok ? L"Patch complete." : L"Patch failed.");
+        if (message) {
+            MessageBoxW(hwnd, message->c_str(), L"Startopia+ Patcher",
+                MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+            delete message;
+        }
+        if (ok) {
+            // The file is patched now; say so and keep Patch disabled.
+            g_detected = nullptr;
+            g_versionColour = RGB(0, 110, 0);
+            SetWindowTextW(g_versionText, L"Version: this game file is patched with Startopia+. Ready to play.");
+            InvalidateRect(g_versionText, nullptr, TRUE);
+            EnableWindow(g_patchBtn, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_CLOSE:
+        if (g_workerRunning) {
+            MessageBoxW(hwnd, L"The patch is still running. Wait for it to finish.",
+                L"Startopia+ Patcher", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        if (g_titleFont) DeleteObject(g_titleFont);
+        if (g_font) DeleteObject(g_font);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// -----------------------------------------------------------------------------
+// Entry point
+// -----------------------------------------------------------------------------
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
+{
+    g_instance = instance;
+
+    INITCOMMONCONTROLSEX commonControls{};
+    commonControls.dwSize = sizeof(commonControls);
+    commonControls.dwICC = ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&commonControls);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = instance;
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm = wc.hIcon;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
+    wc.lpszClassName = L"StartopiaPlusPatcherWindow";
+    if (!RegisterClassExW(&wc)) {
+        MessageBoxW(nullptr, L"Could not register the patcher window.",
+            L"Startopia+ Patcher", MB_OK | MB_ICONERROR);
         return 1;
     }
-    std::printf("[OK] Redirected %d CreateWindowExA call site(s) -> StartopiaPluginsLoader.dll\n", patchedWindowCalls);
 
-    // Campaign menu hooks
-    WriteJmpHook(pe, 0x0059414D, vaTrEntry, 7);
-    WriteJmpHook(pe, 0x00594290, vaTrTitle, 5);
-    WriteJmpHook(pe, 0x00594304, vaTrId, 6);
-    WriteJmpHook(pe, 0x00594338, vaTrBound, 9);
+    // Fixed-size window: the layout does not depend on a resize.
+    const int clientW = 620;
+    const int clientH = 296;
+    RECT rect{ 0, 0, clientW, clientH };
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    AdjustWindowRectEx(&rect, style, FALSE, WS_EX_DLGMODALFRAME);
 
-    // Mission startup sync + backup plugin loader trigger (0x005863AA)
-    int hookStartRaw = RvaToRawOffset(pe, 0x005863AA - IMAGE_BASE);
-    uint8_t callSync[5] = { 0xE8, 0, 0, 0, 0 };
-    *reinterpret_cast<int32_t*>(callSync + 1) = static_cast<int32_t>(vaSync - (0x005863AA + 5));
-    std::memcpy(pe.data() + hookStartRaw, callSync, sizeof(callSync));
+    int screenW = GetSystemMetrics(SM_CXSCREEN);
+    int screenH = GetSystemMetrics(SM_CYSCREEN);
+    int wndW = rect.right - rect.left;
+    int wndH = rect.bottom - rect.top;
 
-    std::ofstream outFile(exePath, std::ios::binary);
-    outFile.write(reinterpret_cast<const char*>(pe.data()), pe.size());
-    outFile.close();
+    g_mainWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"StartopiaPlusPatcherWindow",
+        L"Startopia+ Patcher", style,
+        (screenW - wndW) / 2, (screenH - wndH) / 2, wndW, wndH,
+        nullptr, nullptr, instance, nullptr);
+    if (!g_mainWnd) {
+        MessageBoxW(nullptr, L"Could not create the patcher window.",
+            L"Startopia+ Patcher", MB_OK | MB_ICONERROR);
+        return 1;
+    }
 
-    std::printf("[SUCCESS] Patched %s cleanly (CreateWindowExA Plugin Loader + Expanded Campaign + Version Label)!\n", exePath.c_str());
-    return 0;
+    ShowWindow(g_mainWnd, showCommand);
+    UpdateWindow(g_mainWnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(g_mainWnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    return static_cast<int>(msg.wParam);
 }

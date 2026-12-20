@@ -15,12 +15,12 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="dllmain.cpp">
+    <ClCompile Include="StartopiaPluginsLoaderDLLMain.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="MinHook.h">
+    <ClInclude Include="..\Shared\MinHook.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
