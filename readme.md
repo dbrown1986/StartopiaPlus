@@ -29,6 +29,7 @@ The **Startopia+** suite modernizes Startopia's 2001 engine without breaking sto
 | Quick Sandbox Plugin | ✅ |
 | Wav2TFA | ✅ |
 | Startopia HUD Plugin | ❌ (WIP) |
+| Graphics Overhaul | ❌ |
 
 ---
 
