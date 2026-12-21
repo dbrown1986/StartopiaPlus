@@ -18,6 +18,20 @@ The **Startopia+** suite modernizes Startopia's 2001 engine without breaking sto
 
 ---
 
+## Progress
+
+| Component | Status |
+| --- | :---: |
+| Core Patcher | ✅ |
+| Plugins Loader | ✅ |
+| Startopia Music Plugin | ✅ |
+| Startopia Display Plugin | ✅ |
+| Quick Sandbox Plugin | ✅ |
+| Wav2TFA | ✅ |
+| Startopia HUD Plugin | ❌ (WIP) |
+
+---
+
 ## Core Tools & Standalone Utilities
 
 ### 1. StartopiaPlusPatcher (`StartopiaPlusPatcher.exe`)
