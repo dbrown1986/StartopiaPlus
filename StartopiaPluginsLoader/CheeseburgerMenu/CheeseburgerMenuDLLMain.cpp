@@ -446,7 +446,7 @@ void DetectGameVersion()
     const BYTE sig100[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x28, 0x39 };
     const BYTE sig101[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0xD8, 0xF7 };
     const BYTE sig102[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x08, 0x3F };
-    const BYTE sigB3[]  = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x8D, 0x07 };
+    const BYTE sigB3[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x8D, 0x07 };
     const BYTE sigB3D[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0xCD, 0xA7 };
 
     if (timeStamp == 0x3B1043EA) {
@@ -980,6 +980,20 @@ static const char* PeepSpeciesLabel(int speciesId)
 
 static DWORD g_lastCensusTickMs = 0;
 static bool  g_forceCensusRefresh = true;
+
+// Census stability tracking. A save load rebuilds the player object, the Peep
+// entities and the owned-count buckets over several frames. While that happens,
+// Peeps can exist before their hire bit is restored, so they look like visitors
+// and auto-maintain would spawn replacements from the INI targets. Auto-maintain
+// only acts when two fresh census snapshots agree and no load transition is open.
+static void* g_lastCensusPlayer = nullptr;
+static DWORD g_censusSuspectUntilMs = 0;
+static bool  g_censusTrustworthy = false;
+static bool  g_censusHavePrevSnapshot = false;
+static DWORD g_prevCensusSnapshotMs = 0;
+static int   g_prevCensusResidentCounts[24]{};
+static int   g_prevCensusVisitorCounts[24]{};
+static int   g_prevCensusOwnedCounts[24]{};
 
 // ==============================================================================
 // Save / load the preferred auto-maintain numbers
@@ -1640,12 +1654,74 @@ void RefreshLiveEntityCounts(void* pPlayer)
     memcpy(g_liveTechSubCounts, techSubCounts, sizeof(techSubCounts));
     g_totalLiveCrates = totCrates;
 
+    const DWORD now = GetTickCount();
+
+    int enginePeepTotal = 0;
+    __try {
+        enginePeepTotal = *(int*)((BYTE*)pPlayer + 0x15CE);
+        if (enginePeepTotal < 0 || enginePeepTotal > 100000) enginePeepTotal = 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        enginePeepTotal = 0;
+    }
+
+    int ownedSum = 0;
+    for (int sp = 5; sp <= 22; sp++) ownedSum += peepOwnedCounts[sp];
+
+    // A save load or a new map replaces the player object and rebuilds the
+    // entities. Do not let auto-maintain act on that half-loaded snapshot.
+    const bool playerChanged = (g_lastCensusPlayer != pPlayer);
+    if (playerChanged) {
+        if (g_lastCensusPlayer != nullptr) {
+            g_censusSuspectUntilMs = now + 15000;
+            g_censusHavePrevSnapshot = false;
+            for (int sp = 0; sp < 24; sp++) {
+                g_peepSpawnBaselineValid[sp] = false;
+                g_peepSpawnPaused[sp] = false;
+            }
+            for (int cid = 0; cid < 18; cid++) {
+                g_crateSpawnBaselineValid[cid] = false;
+                g_crateSpawnPaused[cid] = false;
+            }
+            LogMsg("[CENSUS] Player object changed (save/load or new map). Auto-maintain paused for 15s while counts settle.\n");
+        }
+        g_lastCensusPlayer = pPlayer;
+    }
+
+    // Engine says there are Peeps/residents, but the live scan sees none: the
+    // load is not finished. Retry on the fast queue timer until it settles.
+    const bool inconsistent =
+        (enginePeepTotal > 0 && (totRes + totVis) == 0) ||
+        (ownedSum > 0 && totRes == 0);
+    if (inconsistent) {
+        g_censusSuspectUntilMs = now + 5000;
+        g_censusHavePrevSnapshot = false;
+        g_forceCensusRefresh = true;
+        static DWORD s_lastInconsistentLogMs = 0;
+        if ((DWORD)(now - s_lastInconsistentLogMs) >= 2000) {
+            s_lastInconsistentLogMs = now;
+            LogMsg("[CENSUS] Counts not settled (EnginePeepCount=%d OwnedSum=%d Res=%d Vis=%d). Retrying; auto-maintain paused.\n",
+                enginePeepTotal, ownedSum, totRes, totVis);
+        }
+    }
+
+    const bool sameAsPrev = g_censusHavePrevSnapshot &&
+        memcmp(g_prevCensusResidentCounts, resCounts, sizeof(resCounts)) == 0 &&
+        memcmp(g_prevCensusVisitorCounts, visCounts, sizeof(visCounts)) == 0 &&
+        memcmp(g_prevCensusOwnedCounts, peepOwnedCounts, sizeof(peepOwnedCounts)) == 0;
+    g_censusTrustworthy = !inconsistent && sameAsPrev &&
+        (now - g_prevCensusSnapshotMs) >= 1000 &&
+        (LONG)(now - g_censusSuspectUntilMs) >= 0;
+
+    memcpy(g_prevCensusResidentCounts, resCounts, sizeof(resCounts));
+    memcpy(g_prevCensusVisitorCounts, visCounts, sizeof(visCounts));
+    memcpy(g_prevCensusOwnedCounts, peepOwnedCounts, sizeof(peepOwnedCounts));
+    g_prevCensusSnapshotMs = now;
+    g_censusHavePrevSnapshot = true;
+
     static bool s_loggedFirstCensus = false;
     if (!s_loggedFirstCensus && (totRes + totVis) > 0) {
         s_loggedFirstCensus = true;
-        int enginePeepTotal = *(int*)((BYTE*)pPlayer + 0x15CE);
-        int ownedSum = 0;
-        for (int sp = 5; sp <= 22; sp++) ownedSum += peepOwnedCounts[sp];
         int bucketTotal = 0;
         for (int cid = 1; cid <= 17; cid++) bucketTotal += crateBucketCounts[cid];
         LogMsg("[CENSUS-DIAG] pPlayer=0x%p | Res=%d Vis=%d (EnginePeepCount=%d OwnedSum=%d DeadOwned=%d) Crates=%d Class2=%d BucketTotal=%d MyCrates=%d CargoBay=%d\n",
@@ -1653,8 +1729,10 @@ void RefreshLiveEntityCounts(void* pPlayer)
             bucketTotal, crateMyTotal, foundCargoBay ? 1 : 0);
     }
 
-    g_lastCensusTickMs = GetTickCount();
-    g_forceCensusRefresh = false;
+    g_lastCensusTickMs = now;
+    if (!inconsistent) {
+        g_forceCensusRefresh = false;
+    }
 
     if (!g_config.useImGUI && g_menuHwnd != nullptr) {
         UpdateClassicCountLabels();
@@ -1711,6 +1789,19 @@ void EvaluateAutoMaintainRules(void* pPlayer)
         if (!g_cmdQueue.empty()) return;
     }
 
+    // Never act on a half-loaded or shifting census. Wait until the load has
+    // finished and two snapshots agree, so loaded residents are not mistaken
+    // for visitors and replaced from the saved INI targets.
+    if (!g_censusTrustworthy) {
+        static DWORD s_lastSkippedLogMs = 0;
+        DWORD now = GetTickCount();
+        if ((DWORD)(now - s_lastSkippedLogMs) >= 5000) {
+            s_lastSkippedLogMs = now;
+            LogMsg("[AUTO-MAINTAIN] Skipped: census not settled yet.\n");
+        }
+        return;
+    }
+
     std::lock_guard<std::mutex> lock(g_maintainMutex);
 
     // 1. Replenish any Peep species below target count (strictly Resident for hireable species)
@@ -1723,6 +1814,19 @@ void EvaluateAutoMaintainRules(void* pPlayer)
         int scanCount = g_livePeepResidentCounts[id];
         int ownedCount = g_livePeepOwnedCounts[id];
         int currentCount = ownedCount > scanCount ? ownedCount : scanCount;
+
+        // Engine owned count and live scan disagree (load still in progress).
+        // Skip this species rather than spawn replacements for loaded staff.
+        if (ownedCount > 0 && scanCount == 0) {
+            static DWORD s_lastMismatchLogMs[24]{};
+            DWORD now = GetTickCount();
+            if ((DWORD)(now - s_lastMismatchLogMs[id]) >= 5000) {
+                s_lastMismatchLogMs[id] = now;
+                LogMsg("[AUTO-PEEP] ID %d skipped: scan=%d residents but engine owned count=%d. Counts still settling.\n",
+                    id, scanCount, ownedCount);
+            }
+            continue;
+        }
 
         if (currentCount >= rule.targetCount) {
             g_peepSpawnBaselineValid[id] = false;

@@ -35,6 +35,10 @@
 //      and call the frontend action dispatcher.
 //   3. /sandbox:<id> is applied by setting the mission before the launch
 //      (InitMission(&missionStruct, id, 0), or the mission id global on 1.00).
+//   4. When the sandbox starts, we clear the direct-start flag again. The game
+//      checks the same flag when it returns to the main menu after a restart
+//      of the session; if the flag stays set, the game re-runs startSandbox()
+//      instead of the main menu (black screen).
 //
 // Every address below was read from that build's Ghidra dump and then checked
 // against the bytes of the build's exe.
@@ -178,10 +182,10 @@ static HMODULE g_hSelfModule = nullptr;
 static char g_gameDir[MAX_PATH] = {};
 static char g_pluginDir[MAX_PATH] = {};
 
-using tBootStep     = void(__fastcall*)(void* ctx);
+using tBootStep = void(__fastcall*)(void* ctx);
 using tStartSandbox = void(__fastcall*)(unsigned char mode, unsigned char arg);
 using tActionDispatch = void(__fastcall*)(uintptr_t frontendMgr);
-using tInitMission  = void(__thiscall*)(void* pStruct, short missionId, int flag);
+using tInitMission = void(__thiscall*)(void* pStruct, short missionId, int flag);
 
 static tBootStep     oBootStep = nullptr;
 static tStartSandbox oStartSandbox = nullptr;
@@ -371,6 +375,15 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
     }
 
     __try {
+        // 0. Clear the native direct-start flag. The boot path has already
+        //    taken its direct branch by now. On 1.00 the game checks this same
+        //    flag again when it rebuilds the session on quit to the main menu;
+        //    if the flag is still 1, it calls startSandbox() again instead of
+        //    showing the menu, which ends in a black screen.
+        if (g_offsets.directFlag != 0) {
+            *reinterpret_cast<volatile unsigned char*>(g_offsets.directFlag) = 0;
+        }
+
         // 1. Select the mission (default 98, or /sandbox:<id>).
         if (g_offsets.initMission != 0 && g_offsets.missionStruct != 0) {
             auto InitMission = reinterpret_cast<tInitMission>(g_offsets.initMission);

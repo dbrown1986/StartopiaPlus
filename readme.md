@@ -24,12 +24,13 @@ The **Startopia+** suite modernizes Startopia's 2001 engine without breaking sto
 | --- | :---: |
 | Core Patcher | ✅ |
 | Plugins Loader | ✅ |
+| Cheeseburger Debug Menu | ✅ |
 | Startopia Music Plugin | ✅ |
 | Startopia Display Plugin | ✅ |
 | Quick Sandbox Plugin | ✅ |
 | Wav2TFA | ✅ |
 | Startopia HUD Plugin | ❌ (WIP) |
-| Graphics Overhaul | ❌ |
+| Graphics Overhaul | ❌ (WIP) |
 
 ---
 
@@ -92,6 +93,16 @@ An experimental interface and telemetry plugin aimed at exposing additional stat
 * **Scope:** Designed to hook Startopia's 2D rendering and UI update routines to surface live station telemetry, entity counts, and quality-of-life HUD overlays directly on the main viewport.
 * **Current Status (`[*]`):** Very early work-in-progress; calling-convention verification and overlay rendering hooks are still in active development and may not be fully functional.
 
+### 9. `[*]` StartopiaGraphics (`StartopiaGraphics.dll`) — *Early Work*
+An experimental loader that will replace loading of SSM and DDT from a separate assets folder.
+* **Scope:** Designed to hook Startopia's asset loading routines to redirect SSM and DDT file requests to a separate assets folder, enabling easier modding and asset management.
+* **Current Status (`[*]`):** Very early work-in-progress; asset redirection hooks and loading logic are still under active development and may not be fully functional.
+
+---
+
+## Why Modular Plugins?
+Alongside limiting bugs to certain plugins rather than having one large plugin that has a bug burried somewhere in its code, this also allows users to pick and choose what they want included in their game experience.
+
 ---
 
 ## Installation & Quick Start
@@ -126,6 +137,16 @@ An experimental interface and telemetry plugin aimed at exposing additional stat
 * **Early-Stage Modules (`[*]`):** `QuickSandbox` and `StartopiaHUD` are early development builds and may experience crashes, incomplete UI elements, or inconsistent behavior across different game builds.
 * **Occasional Black Screen on Map Load:** When starting a mission or sandbox session with plugins active, the screen may occasionally remain black; restarting the game and reloading resolves this.
 * **Combat Music Transitions (`StartopiaAudio`):** Battle music (`battleSound*`) detection and exit timing can occasionally cut back to deck music early or continue looping until switching decks.
+
+---
+
+## ⚠️ AI-Generated Project Notice
+
+This repository was primarily built using generative AI tools. 
+
+* **Experimental Nature:** While the core features have been tested, edge cases, performance bottlenecks, or security vulnerabilities may exist. 
+* **No Guarantees:** Do not use this project in critical or production systems without conducting your own thorough code audit.
+* **Contributions:** Human pull requests, bug reports, and security audits are heavily encouraged!
 
 ---
 

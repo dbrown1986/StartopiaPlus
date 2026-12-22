@@ -77,11 +77,11 @@ struct MusicOffsets {
     uint32_t sigLen;
 };
 
-static const uint8_t kMusicSig_1_00[36] = {0x53,0x8B,0xD9,0x8B,0xC3,0x80,0x3B,0x00,0x74,0x10,0x80,0x38,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x48,0x01,0x40,0x84,0xC9,0x75,0xF0,0x68,0xFC,0x87,0x78,0x00,0x53,0xE8,0x3A,0x05,0x05};
-static const uint8_t kMusicSig_1_01[36] = {0x53,0x8B,0xD9,0x8B,0xC3,0x80,0x3B,0x00,0x74,0x10,0x80,0x38,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x48,0x01,0x40,0x84,0xC9,0x75,0xF0,0x68,0x74,0x4D,0x79,0x00,0x53,0xE8,0x3A,0x05,0x05};
-static const uint8_t kMusicSig_b3[36]   = {0x56,0x8B,0xF1,0x8B,0xC6,0x8A,0x16,0x84,0xD2,0x74,0x15,0x0F,0x1F,0x44,0x00,0x00,0x80,0xFA,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x50,0x01,0x40,0x84,0xD2,0x75,0xF0,0x68,0xF0,0x34,0x7A};
-static const uint8_t kMusicSig_b3d[36]  = {0x56,0x8B,0xF1,0x8B,0xC6,0x8A,0x16,0x84,0xD2,0x74,0x15,0x0F,0x1F,0x44,0x00,0x00,0x80,0xFA,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x50,0x01,0x40,0x84,0xD2,0x75,0xF0,0x68,0x90,0xD8,0x7A};
-static const uint8_t kMusicSig_1_02[36] = {0x55,0x8B,0xEC,0x83,0xEC,0x40,0x56,0x57,0x89,0x55,0xF4,0x89,0x4D,0xF8,0x8B,0x0D,0x74,0x6E,0xD6,0x00,0xE8,0x07,0xF9,0xFF,0xFF,0x89,0x45,0xF0,0x8B,0x45,0xF4,0x89,0x45,0xEC,0x8B,0x4D};
+static const uint8_t kMusicSig_1_00[36] = { 0x53,0x8B,0xD9,0x8B,0xC3,0x80,0x3B,0x00,0x74,0x10,0x80,0x38,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x48,0x01,0x40,0x84,0xC9,0x75,0xF0,0x68,0xFC,0x87,0x78,0x00,0x53,0xE8,0x3A,0x05,0x05 };
+static const uint8_t kMusicSig_1_01[36] = { 0x53,0x8B,0xD9,0x8B,0xC3,0x80,0x3B,0x00,0x74,0x10,0x80,0x38,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x48,0x01,0x40,0x84,0xC9,0x75,0xF0,0x68,0x74,0x4D,0x79,0x00,0x53,0xE8,0x3A,0x05,0x05 };
+static const uint8_t kMusicSig_b3[36] = { 0x56,0x8B,0xF1,0x8B,0xC6,0x8A,0x16,0x84,0xD2,0x74,0x15,0x0F,0x1F,0x44,0x00,0x00,0x80,0xFA,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x50,0x01,0x40,0x84,0xD2,0x75,0xF0,0x68,0xF0,0x34,0x7A };
+static const uint8_t kMusicSig_b3d[36] = { 0x56,0x8B,0xF1,0x8B,0xC6,0x8A,0x16,0x84,0xD2,0x74,0x15,0x0F,0x1F,0x44,0x00,0x00,0x80,0xFA,0x5F,0x75,0x03,0xC6,0x00,0x5C,0x8A,0x50,0x01,0x40,0x84,0xD2,0x75,0xF0,0x68,0x90,0xD8,0x7A };
+static const uint8_t kMusicSig_1_02[36] = { 0x55,0x8B,0xEC,0x83,0xEC,0x40,0x56,0x57,0x89,0x55,0xF4,0x89,0x4D,0xF8,0x8B,0x0D,0x74,0x6E,0xD6,0x00,0xE8,0x07,0xF9,0xFF,0xFF,0x89,0x45,0xF0,0x8B,0x45,0xF4,0x89,0x45,0xEC,0x8B,0x4D };
 
 static const MusicOffsets OFFSETS_1_00 = {
     "1.00", 0x006BCD10, 0x007908A4, 0x006C6730, 0x006C6910, 0x006C6960,
@@ -513,8 +513,7 @@ static constexpr uint32_t kSilentHeaderSize = 22;
 // Extra silence that a deck track's silent stand-in carries after the real audio ends.
 // The engine keeps the track "playing" (silently) for this time and only then asks for
 // the next track, so the old song never repeats and the tracks do not overlap.
-// Vanilla Startopia sometimes had about 30 s of silence between deck tracks.
-static constexpr double   kDeckTrackGapSeconds = 30.0;
+static constexpr double   kDeckTrackGapSeconds = 15.0;
 
 // Exact payload length for a track of durSec seconds, rounded to a whole PCM block.
 static uint32_t DurationToSilentPayloadBytes(double durSec)
@@ -1286,6 +1285,10 @@ static void ActivateDeckPlayback(int deckId, bool forceRestartFromZero = false)
     std::string    trackPath;
     CustomAudioExt trackExt = CustomAudioExt::None;
     double         resumeOffsetSec = 0.0;
+    bool           inGap = false;
+    bool           advancedSlot = false;
+    int            slotFromIdx = -1;
+    int            slotToIdx = -1;
     ULONGLONG      now = GetTickCount64();
 
     {
@@ -1317,21 +1320,46 @@ static void ActivateDeckPlayback(int deckId, bool forceRestartFromZero = false)
             ds.trackStartTick = now;
             resumeOffsetSec = 0.0;
         }
-        else {
+        else if (!ds.playlist.empty()) {
+            // Each deck track owns a timeline slot of (audio length + gap). The engine's
+            // silent TFA has the same length, so the real audio and the engine stream stay
+            // in step: audio plays for `dur` seconds, then silence for `gap` seconds.
+            const int n = static_cast<int>(ds.playlist.size());
             double elapsedTotal = static_cast<double>(now - ds.trackStartTick) / 1000.0;
-            while (!ds.playlist.empty()) {
-                double curDur = ds.playlist[ds.currentTrackIdx].durationSec;
-                if (curDur <= 1.0) curDur = 180.0;
-                if (elapsedTotal < curDur) {
-                    resumeOffsetSec = elapsedTotal;
-                    break;
+
+            auto getSlot = [&](int idx, double& outDur, double& outSlot) {
+                outDur = ds.playlist[idx].durationSec;
+                if (outDur <= 1.0) outDur = 180.0;
+                outSlot = outDur + kDeckTrackGapSeconds;
+                };
+
+            double curDur = 0.0, curSlot = 0.0;
+            getSlot(ds.currentTrackIdx, curDur, curSlot);
+
+            if (elapsedTotal >= curSlot) {
+                // The engine's silent stand-in finished and the engine is starting the
+                // next track now. Move to the next slot and start that track at 0:00.
+                int steps = 0;
+                while (elapsedTotal >= curSlot && steps < n) {
+                    elapsedTotal -= curSlot;
+                    ds.currentTrackIdx = (ds.currentTrackIdx + 1) % n;
+                    ++steps;
+                    getSlot(ds.currentTrackIdx, curDur, curSlot);
                 }
-                elapsedTotal -= curDur;
-                ds.currentTrackIdx = (ds.currentTrackIdx + 1) % static_cast<int>(ds.playlist.size());
-                // The silence gap after a deck track does not count as the next track's
-                // play time, so the next track starts at its beginning.
-                if (elapsedTotal <= kDeckTrackGapSeconds) elapsedTotal = 0.0;
-                ds.trackStartTick = now - static_cast<ULONGLONG>(elapsedTotal * 1000.0);
+                ds.trackStartTick = now;
+                resumeOffsetSec = 0.0;
+                advancedSlot = true;
+                slotFromIdx = (ds.currentTrackIdx - steps % n + n) % n;
+                slotToIdx = ds.currentTrackIdx;
+            }
+            else if (elapsedTotal >= curDur) {
+                // Real audio has ended; the silent gap is running. Keep the custom player
+                // silent until the engine moves to the next track.
+                inGap = true;
+                resumeOffsetSec = 0.0;
+            }
+            else {
+                resumeOffsetSec = elapsedTotal;
             }
         }
 
@@ -1340,11 +1368,24 @@ static void ActivateDeckPlayback(int deckId, bool forceRestartFromZero = false)
         trackExt = active.ext;
     }
 
+    if (inGap) {
+        // Silence between tracks: stop the real audio so nothing overlaps or loops.
+        g_musicPlayer.Stop();
+        return;
+    }
+
     if (trackExt != CustomAudioExt::None && !trackPath.empty()) {
+        if (advancedSlot) {
+            LogAudio("[DeckGap] Deck %d finished track %d -> starting track %d at 0.0s after %.1fs gap\n",
+                deckId, slotFromIdx, slotToIdx, kDeckTrackGapSeconds);
+        }
         LogAudio("[DeckFocus] Deck %d active -> '%s' at %.1fs\n", deckId, trackPath.c_str(), resumeOffsetSec);
         // Deck tracks play once. At the end the player outputs silence until the engine
         // asks for the next track, so the old song never repeats a few seconds.
-        g_musicPlayer.PlayTrackAtOffset(trackPath, trackExt, resumeOffsetSec, false, forceRestartFromZero);
+        // advancedSlot: always restart, so a one-track playlist repeats cleanly instead
+        // of hitting the "same path already playing" early return.
+        g_musicPlayer.PlayTrackAtOffset(trackPath, trackExt, resumeOffsetSec, false,
+            forceRestartFromZero || advancedSlot);
     }
     else {
         g_musicPlayer.Stop();
@@ -1738,7 +1779,7 @@ static void InstallAudioHooks()
     if (MH_EnableHook(MH_ALL_HOOKS) == MH_OK) {
         g_hooksInstalled = true;
         std::thread(HotkeyWatcherLoop).detach();
-        LogAudio("[Init] StartopiaAudio v16 (ESC Menu Music + Frozen Timeline + Pooled Battle DSB_Play Hook) active.\n");
+        LogAudio("[Init] StartopiaAudio v17 (ESC Menu Music + Frozen Timeline + %.0fs Deck Gap + Pooled Battle DSB_Play Hook) active.\n", kDeckTrackGapSeconds);
     }
 }
 

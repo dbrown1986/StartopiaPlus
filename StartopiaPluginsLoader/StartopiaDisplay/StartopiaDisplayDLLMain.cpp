@@ -8,9 +8,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include "..\..\Shared\MinHook.h"
+#include <intrin.h>
+#include "../../Shared/MinHook.h"
 
 #pragma comment(lib, "Psapi.lib")
+#pragma comment(lib, "dwmapi.lib")
+
+extern "C" HRESULT WINAPI DwmFlush(void);
 
 struct DisplayConfig {
     bool forceWindowed = true;
@@ -39,6 +43,9 @@ static DWORD  g_bootTick = 0;
 static IDirectDraw7* g_pDD7 = nullptr;
 static IDirectDrawSurface7* g_pFakePrimary = nullptr;
 static IDirectDrawSurface7* g_pFakeBackBuffer = nullptr;
+static IDirectDrawSurface7* g_pWindowPrimary = nullptr; // game's own primary surface in forced windowed path
+static IDirectDrawSurface7* g_pPresentBuf = nullptr;   // hidden copy of the window primary; scene and cursor are drawn here first
+static bool                 g_presentCopyActive = false; // true when g_pPresentBuf is ready
 static IDirectDrawSurface7* g_pBinkStagingSurf = nullptr;
 static IDirectDrawSurface7* g_binkTargetSurf = nullptr;
 static int                  g_binkStagingW = 0;
@@ -47,8 +54,43 @@ static volatile LONG        g_activeBinkCount = 0;
 static int                  g_lastBinkWidth = 640;
 static int                  g_lastBinkHeight = 480;
 static bool                 g_lockedToStaging = false;
+// True when the plugin forced the game's own windowed display path. In that
+// path the game creates a normal primary surface and its own offscreen render
+// target, then presents with Blt. The fake primary/backbuffer redirection must
+// stay off, or the presented frames never reach the real window.
+static bool                 g_gameWindowedPath = false;
 
 #define BORDERLESS_STYLE (WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE)
+#define WM_APP_ENFORCE_BORDERLESS (WM_APP + 0x51)
+
+typedef LONG(WINAPI* tSetWindowLongA)(HWND hWnd, int nIndex, LONG dwNewLong);
+static tSetWindowLongA pOriginalSetWindowLongA = nullptr;
+
+typedef HWND(WINAPI* tCreateWindowExA)(DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lpWindowName,
+    DWORD dwStyle, int X, int Y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam);
+
+static tCreateWindowExA pOriginalCreateWindowExA = nullptr;
+
+static void SyncPresent()
+{
+    // DWM composition is the real display sync for a windowed game. Fall back
+    // to the DirectDraw vblank wait only when DWM is not available.
+    if (SUCCEEDED(DwmFlush())) return;
+    if (g_pDD7) g_pDD7->WaitForVerticalBlank(DDWAITVB_BLOCKBEGIN, nullptr);
+}
+
+static void ApplyBorderlessStyle(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd)) return;
+    LONG cur = GetWindowLongA(hwnd, GWL_STYLE);
+    if (cur == static_cast<LONG>(BORDERLESS_STYLE)) return;
+    if (pOriginalSetWindowLongA)
+        pOriginalSetWindowLongA(hwnd, GWL_STYLE, static_cast<LONG>(BORDERLESS_STYLE));
+    else
+        SetWindowLongA(hwnd, GWL_STYLE, static_cast<LONG>(BORDERLESS_STYLE));
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
 
 static void LogDisplay(const char* fmt, ...)
 {
@@ -72,6 +114,33 @@ static void LogDisplay(const char* fmt, ...)
         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
         msgBuf);
     fflush(g_logFile);
+}
+
+// Present-path diagnostics (only written to StartopiaDisplay.log when EnableLog=true).
+static unsigned long g_presFlipFake = 0, g_presFlipOther = 0, g_presBltWin = 0, g_presBltFake = 0, g_presBltOther = 0,
+g_presBltFastWin = 0, g_presLockWin = 0;
+static DWORD g_presLogTick = 0;
+static LONG g_presLastDst[4] = { 0, 0, 0, 0 };
+static DWORD g_presLastFlags = 0;
+static int g_presLastSrcRect = 0;
+static unsigned long g_presLockRa = 0;
+static DWORD g_presLockFlags = 0;
+static LONG g_presLockRect[4] = { 0, 0, 0, 0 };
+static void LogPresentStats()
+{
+    if (!g_config.enableLog) return;
+    const DWORD now = GetTickCount();
+    if (g_presLogTick != 0 && now - g_presLogTick < 2000) return;
+    g_presLogTick = now;
+    RECT cr{};
+    HWND hw = g_ddHwnd ? g_ddHwnd : g_gameHwnd;
+    if (hw && IsWindow(hw)) GetClientRect(hw, &cr);
+    LogDisplay("[PRESENT] winPath=%d flipFake=%lu flipOther=%lu bltWin=%lu bltFake=%lu bltOther=%lu bltFastWin=%lu lockWin=%lu client=%ldx%ld req=%ux%u\n",
+        g_gameWindowedPath ? 1 : 0, g_presFlipFake, g_presFlipOther, g_presBltWin, g_presBltFake, g_presBltOther,
+        g_presBltFastWin, g_presLockWin, cr.right - cr.left, cr.bottom - cr.top, g_reqWidth, g_reqHeight);
+    LogDisplay("[PRESENT2] bltDst=(%ld,%ld,%ld,%ld) bltFlags=0x%08X bltSrcRect=%d lockRa=0x%08X lockFlags=0x%08X lockRect=(%ld,%ld,%ld,%ld)\n",
+        g_presLastDst[0], g_presLastDst[1], g_presLastDst[2], g_presLastDst[3], g_presLastFlags, g_presLastSrcRect,
+        g_presLockRa, g_presLockFlags, g_presLockRect[0], g_presLockRect[1], g_presLockRect[2], g_presLockRect[3]);
 }
 
 static bool ParseIniBool(const char* val, bool defaultVal)
@@ -152,6 +221,10 @@ static void LoadOrCreateDisplayIni()
 
     g_reqWidth = static_cast<DWORD>(g_config.windowWidth);
     g_reqHeight = static_cast<DWORD>(g_config.windowHeight);
+
+    LogDisplay("[CONFIG] ini=%s log=%s ForceWindowed=%d %ux%u StretchBink=%d EnableLog=%d\n",
+        g_iniPath, g_logPath, g_config.forceWindowed ? 1 : 0, g_reqWidth, g_reqHeight,
+        g_config.stretchIntroVideos ? 1 : 0, g_config.enableLog ? 1 : 0);
 }
 
 static RECT ComputeScaledTargetRect(int targetW, int targetH)
@@ -213,9 +286,6 @@ void __stdcall hkBinkClose(void* binkHandle)
 // ==============================================================================
 // Window Style & WndProc Subclassing (Borderless Frame + Cursor Suppression)
 // ==============================================================================
-typedef LONG(WINAPI* tSetWindowLongA)(HWND hWnd, int nIndex, LONG dwNewLong);
-static tSetWindowLongA pOriginalSetWindowLongA = nullptr;
-
 static bool IsGameWindow(HWND hWnd)
 {
     if (!hWnd) return false;
@@ -230,16 +300,36 @@ LONG WINAPI hkSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong)
         if (g_gameHwnd == nullptr && IsGameWindow(hWnd)) {
             g_gameHwnd = hWnd;
         }
-        if (hWnd == g_gameHwnd) {
+        if (hWnd == g_gameHwnd || IsGameWindow(hWnd)) {
             dwNewLong = static_cast<LONG>(BORDERLESS_STYLE);
+            PostMessageA(hWnd, WM_APP_ENFORCE_BORDERLESS, 0, 0);
         }
     }
-    return pOriginalSetWindowLongA(hWnd, nIndex, dwNewLong);
+    if (pOriginalSetWindowLongA) {
+        return pOriginalSetWindowLongA(hWnd, nIndex, dwNewLong);
+    }
+    return SetWindowLongA(hWnd, nIndex, dwNewLong);
 }
 
 LRESULT CALLBACK BorderlessGameWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
+    if (uMsg == WM_SETCURSOR) {
+        // The game draws its own software cursor. Hide the Windows arrow so it
+        // does not sit on top of the in-game cursor.
+        SetCursor(nullptr);
+        return TRUE;
+    }
     if (g_config.forceWindowed) {
+        if (uMsg == WM_NCCALCSIZE && wParam) {
+            // Client area covers the whole window: no title bar, no borders.
+            return 0;
+        }
+        if (uMsg == WM_NCPAINT) {
+            return 0;
+        }
+        if (uMsg == WM_NCACTIVATE) {
+            return TRUE;
+        }
         if (uMsg == WM_ERASEBKGND) {
             return 1;
         }
@@ -253,21 +343,29 @@ LRESULT CALLBACK BorderlessGameWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
         if (uMsg == WM_WINDOWPOSCHANGING && g_gameHwnd != nullptr && g_reqWidth > 0 && g_reqHeight > 0 &&
             !IsIconic(hwnd)) {
             auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
-            if (wp != nullptr && (wp->flags & SWP_HIDEWINDOW) == 0) {
-                int posX = (GetSystemMetrics(SM_CXSCREEN) - static_cast<int>(g_reqWidth)) / 2;
-                int posY = (GetSystemMetrics(SM_CYSCREEN) - static_cast<int>(g_reqHeight)) / 2;
-                if (posX < 0) posX = 0;
-                if (posY < 0) posY = 0;
-                wp->x = posX;
-                wp->y = posY;
-                wp->cx = static_cast<int>(g_reqWidth);
-                wp->cy = static_cast<int>(g_reqHeight);
+            if (wp != nullptr && (wp->flags & SWP_HIDEWINDOW) == 0 &&
+                (wp->flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
+                if ((wp->flags & SWP_NOMOVE) == 0) {
+                    int posX = (GetSystemMetrics(SM_CXSCREEN) - static_cast<int>(g_reqWidth)) / 2;
+                    int posY = (GetSystemMetrics(SM_CYSCREEN) - static_cast<int>(g_reqHeight)) / 2;
+                    if (posX < 0) posX = 0;
+                    if (posY < 0) posY = 0;
+                    wp->x = posX;
+                    wp->y = posY;
+                }
+                if ((wp->flags & SWP_NOSIZE) == 0) {
+                    wp->cx = static_cast<int>(g_reqWidth);
+                    wp->cy = static_cast<int>(g_reqHeight);
+                }
                 wp->flags &= ~(SWP_NOSIZE | SWP_NOMOVE);
             }
         }
-        if (uMsg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
-            SetCursor(nullptr);
-            return TRUE;
+        if (uMsg == WM_WINDOWPOSCHANGED || uMsg == WM_ACTIVATE) {
+            ApplyBorderlessStyle(hwnd);
+        }
+        if (uMsg == WM_APP_ENFORCE_BORDERLESS) {
+            ApplyBorderlessStyle(hwnd);
+            return 0;
         }
         if (uMsg == WM_CLOSE) {
             PostQuitMessage(0);
@@ -277,9 +375,50 @@ LRESULT CALLBACK BorderlessGameWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
     return CallWindowProcA(pOriginalGameWndProc, hwnd, uMsg, wParam, lParam);
 }
 
+HWND WINAPI hkCreateWindowExA(DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lpWindowName,
+    DWORD dwStyle, int X, int Y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu,
+    HINSTANCE hInstance, LPVOID lpParam)
+{
+    bool isStartopia = (lpClassName != nullptr && _stricmp(lpClassName, "Startopia") == 0);
+    if (g_config.forceWindowed && isStartopia) {
+        dwStyle &= ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_OVERLAPPED);
+        dwStyle |= BORDERLESS_STYLE;
+        dwExStyle &= ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+        nWidth = static_cast<int>(g_reqWidth);
+        nHeight = static_cast<int>(g_reqHeight);
+        X = (GetSystemMetrics(SM_CXSCREEN) - nWidth) / 2;
+        Y = (GetSystemMetrics(SM_CYSCREEN) - nHeight) / 2;
+        if (X < 0) X = 0;
+        if (Y < 0) Y = 0;
+        hMenu = nullptr;
+    }
+    HWND hwnd = pOriginalCreateWindowExA(dwExStyle, lpClassName, lpWindowName, dwStyle,
+        X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+    if (g_config.forceWindowed && hwnd != nullptr && isStartopia) {
+        g_gameHwnd = hwnd;
+        if (pOriginalGameWndProc == nullptr) {
+            pOriginalGameWndProc = reinterpret_cast<WNDPROC>(
+                pOriginalSetWindowLongA ? pOriginalSetWindowLongA(hwnd, GWL_WNDPROC, reinterpret_cast<LONG>(BorderlessGameWndProc))
+                : SetWindowLongA(hwnd, GWL_WNDPROC, reinterpret_cast<LONG>(BorderlessGameWndProc)));
+        }
+        ApplyBorderlessStyle(hwnd);
+        LogDisplay("[WIN] Created borderless Startopia window 0x%p (%dx%d).\n", hwnd, nWidth, nHeight);
+    }
+    return hwnd;
+}
+
 // ==============================================================================
 // DirectDraw7 Windowed Mode + Bink Lock/Unlock Staging + Upscaled Title Cards
 // ==============================================================================
+// Startopia picks its internal render size from the selected Direct3D display
+// mode (fullscreen path) or from the window client rect (windowed path). A
+// retail build defaults to the fullscreen path, where the first display mode
+// is 640x480 even when the window is 1920x1080. Do not inject /r on the command
+// line: some builds do not parse it and some crash. Instead, after the game
+// selects a Direct3D device, force the windowed path by setting the per-build
+// windowed flag and the device's windowed byte. The DirectDraw hooks below
+// resize the window to the INI size before the game reads its client rect, so
+// the game then lays out and renders at the configured resolution.
 typedef HRESULT(WINAPI* tDirectDrawCreateEx)(GUID* lpGuid, LPVOID* lplpDD, REFIID iid, IUnknown* pUnkOuter);
 static tDirectDrawCreateEx pOriginalDirectDrawCreateEx = nullptr;
 
@@ -330,6 +469,7 @@ struct DisplayBuildProfile {
     DWORD       timestamp;
     uintptr_t   retailFlagVA;     // byte, initialised to 1 in .data
     uintptr_t   windowedFlagVA;   // dword, 1 = windowed, 0 = fullscreen
+    uintptr_t   selectDeviceVA;   // FUN: returns the selected Direct3D device
     uintptr_t   signatureVA;      // code that reads/writes both flags
     const BYTE* signature;
     size_t      signatureLen;
@@ -360,12 +500,40 @@ static const BYTE kDisplaySig_1_02[] = {
 };
 
 static const DisplayBuildProfile kDisplayBuildProfiles[] = {
-    { "1.00",             0x3B1043EA, 0x0077EA18, 0x00A0202C, 0x004AA96C, kDisplaySig_1_00,            sizeof(kDisplaySig_1_00) },
-    { "1.01",             0x3B727110, 0x0078AD48, 0x00A0F43C, 0x004AC600, kDisplaySig_1_01,            sizeof(kDisplaySig_1_01) },
-    { "1.01.1-b3",        0x60985B0A, 0x0081486C, 0x00841AB0, 0x004586A1, kDisplaySig_1_01_1_b3,       sizeof(kDisplaySig_1_01_1_b3) },
-    { "1.01.1-b3_debug",  0x625AC486, 0x00821888, 0x0084EFE4, 0x0045A3F1, kDisplaySig_1_01_1_b3_debug, sizeof(kDisplaySig_1_01_1_b3_debug) },
-    { "1.02",             0x4129209B, 0x00906FE0, 0x00AD1234, 0x005D621F, kDisplaySig_1_02,            sizeof(kDisplaySig_1_02) },
+    { "1.00",             0x3B1043EA, 0x0077EA18, 0x00A0202C, 0x006A8680, 0x004AA96C, kDisplaySig_1_00,            sizeof(kDisplaySig_1_00) },
+    { "1.01",             0x3B727110, 0x0078AD48, 0x00A0F43C, 0x006B4210, 0x004AC600, kDisplaySig_1_01,            sizeof(kDisplaySig_1_01) },
+    { "1.01.1-b3",        0x60985B0A, 0x0081486C, 0x00841AB0, 0x00551480, 0x004586A1, kDisplaySig_1_01_1_b3,       sizeof(kDisplaySig_1_01_1_b3) },
+    { "1.01.1-b3_debug",  0x625AC486, 0x00821888, 0x0084EFE4, 0x005530D0, 0x0045A3F1, kDisplaySig_1_01_1_b3_debug, sizeof(kDisplaySig_1_01_1_b3_debug) },
+    { "1.02",             0x4129209B, 0x00906FE0, 0x00AD1234, 0x00793A40, 0x005D621F, kDisplaySig_1_02,            sizeof(kDisplaySig_1_02) },
 };
+
+typedef unsigned long(__fastcall* tSelectDevice)(void* outDevice, unsigned int arg2);
+static tSelectDevice pOriginalSelectDevice = nullptr;
+static const DisplayBuildProfile* g_buildProfile = nullptr;
+
+static unsigned long __fastcall hkSelectDevice(void* outDevice, unsigned int arg2)
+{
+    unsigned long result = pOriginalSelectDevice ? pOriginalSelectDevice(outDevice, arg2) : 0x80070057u;
+    if (g_config.forceWindowed && result == 0 && outDevice != nullptr && g_buildProfile != nullptr) {
+        void* device = *reinterpret_cast<void**>(outDevice);
+        if (device != nullptr) {
+            __try {
+                *reinterpret_cast<unsigned long*>(reinterpret_cast<unsigned char*>(device) + 0x4bc) = 1;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            __try {
+                *reinterpret_cast<unsigned long*>(g_buildProfile->windowedFlagVA) = 1;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            g_gameWindowedPath = true;
+            LogDisplay("[DISPLAY] Forced windowed display path; render size follows window (%ux%u).\n",
+                g_reqWidth, g_reqHeight);
+        }
+    }
+    return result;
+}
 
 static bool ModuleBytesMatch(HMODULE hMod, uintptr_t va, const BYTE* sig, size_t len)
 {
@@ -528,6 +696,33 @@ static RECT NormalizeDestRectForBackBuffer(const RECT& rawRect)
     return out;
 }
 
+static void GetClientScreenRect(RECT& out)
+{
+    out = { 0, 0, 0, 0 };
+    HWND hw = g_ddHwnd ? g_ddHwnd : g_gameHwnd;
+    if (!hw || !IsWindow(hw)) return;
+    RECT rc{};
+    GetClientRect(hw, &rc);
+    POINT tl = { rc.left, rc.top };
+    POINT br = { rc.right, rc.bottom };
+    ClientToScreen(hw, &tl);
+    ClientToScreen(hw, &br);
+    out = { tl.x, tl.y, br.x, br.y };
+}
+
+// Copy the finished frame from the hidden copy to the visible window surface
+// in one blit. destScreen is in screen coordinates (as DirectDraw wants for a
+// windowed primary); pass false to copy the full client area.
+static void PresentWindowBuffer(const RECT* destScreen)
+{
+    if (!g_pPresentBuf || !g_pWindowPrimary) return;
+    RECT cr{};
+    GetClientScreenRect(cr);
+    if (cr.right <= cr.left || cr.bottom <= cr.top) return;
+    RECT dst = (destScreen != nullptr) ? *destScreen : cr;
+    pOriginalDDS7Blt(g_pWindowPrimary, &dst, g_pPresentBuf, nullptr, DDBLT_WAIT, nullptr);
+}
+
 static void PresentBackBufferToWindow()
 {
     HWND targetHwnd = g_ddHwnd ? g_ddHwnd : (g_gameHwnd ? g_gameHwnd : FindWindowA("Startopia", nullptr));
@@ -550,37 +745,169 @@ HRESULT STDMETHODCALLTYPE hkDDS7_Blt(
     IDirectDrawSurface7* pSurf, LPRECT lpDestRect, LPDIRECTDRAWSURFACE7 lpDDSrcSurface,
     LPRECT lpSrcRect, DWORD dwFlags, LPDDBLTFX lpDDBltFx)
 {
-    if (g_config.forceWindowed && (pSurf == g_pFakePrimary || pSurf == g_pFakeBackBuffer) &&
-        g_pFakeBackBuffer != nullptr && lpDDSrcSurface != g_pFakeBackBuffer &&
-        lpDDSrcSurface != g_pBinkStagingSurf)
-    {
-        IDirectDrawSurface7* targetSurf = g_pFakeBackBuffer;
+    const bool isFakeTarget = (pSurf == g_pFakePrimary || pSurf == g_pFakeBackBuffer);
+    const bool isWindowPrimary = (g_gameWindowedPath && pSurf != nullptr && pSurf == g_pWindowPrimary);
+    if (g_config.forceWindowed) {
+        if (isWindowPrimary) {
+            g_presBltWin++;
+            if (lpDestRect != nullptr) {
+                g_presLastDst[0] = lpDestRect->left; g_presLastDst[1] = lpDestRect->top;
+                g_presLastDst[2] = lpDestRect->right; g_presLastDst[3] = lpDestRect->bottom;
+            }
+            else {
+                g_presLastDst[0] = g_presLastDst[1] = g_presLastDst[2] = g_presLastDst[3] = -1;
+            }
+            g_presLastFlags = dwFlags;
+            g_presLastSrcRect = (lpSrcRect != nullptr) ? 1 : 0;
+        }
+        else if (isFakeTarget) g_presBltFake++;
+        else g_presBltOther++;
+        LogPresentStats();
+    }
 
-        if (lpDestRect != nullptr) {
-            RECT localDest = (pSurf == g_pFakePrimary) ? NormalizeDestRectForBackBuffer(*lpDestRect) : *lpDestRect;
-            RECT localSrc{};
-            LPRECT pEffectiveSrc = lpSrcRect;
-            if (lpSrcRect != nullptr) {
+    // Forced windowed path with a hidden present copy: draw the game's frame
+    // into the copy, then show the copy in one blit. The game draws its
+    // cursor straight onto the primary surface with Lock (handled below);
+    // sending both to the same copy means the window never shows a frame
+    // without the cursor or with an old cursor copy.
+    if (g_config.forceWindowed && g_presentCopyActive && isWindowPrimary && g_pPresentBuf != nullptr &&
+        lpDDSrcSurface != nullptr && lpDDSrcSurface != g_pPresentBuf && lpDDSrcSurface != g_pBinkStagingSurf)
+    {
+        RECT cr{};
+        GetClientScreenRect(cr);
+        RECT origDest{};
+        bool haveDest = (lpDestRect != nullptr);
+        bool fullTarget = false;
+        if (haveDest) origDest = *lpDestRect;
+        RECT localDest = origDest;
+        localDest.left -= cr.left; localDest.right -= cr.left;
+        localDest.top -= cr.top; localDest.bottom -= cr.top;
+
+        if (haveDest)
+        {
+            int dstW = localDest.right - localDest.left;
+            int dstH = localDest.bottom - localDest.top;
+            DDSURFACEDESC2 td{};
+            td.dwSize = sizeof(DDSURFACEDESC2);
+            int targetW = static_cast<int>(g_reqWidth);
+            int targetH = static_cast<int>(g_reqHeight);
+            if (SUCCEEDED(g_pPresentBuf->GetSurfaceDesc(&td)) && td.dwWidth > 0 && td.dwHeight > 0)
+            {
+                targetW = static_cast<int>(td.dwWidth);
+                targetH = static_cast<int>(td.dwHeight);
+            }
+            bool cardBlit = (g_reqWidth > 640 || g_reqHeight > 480) &&
+                ((dstW == 640 && dstH == 480) ||
+                    (dstW == targetW && dstH == targetH));
+            if (cardBlit)
+            {
+                DDSURFACEDESC2 srcDesc{};
+                srcDesc.dwSize = sizeof(DDSURFACEDESC2);
+                if (SUCCEEDED(lpDDSrcSurface->GetSurfaceDesc(&srcDesc)) &&
+                    (srcDesc.dwWidth > 640 || srcDesc.dwHeight > 480))
+                {
+                    localDest = ComputeScaledTargetRect(targetW, targetH);
+                    fullTarget = true;
+                }
+            }
+        }
+
+        LPRECT pLocalDest = haveDest ? &localDest : nullptr;
+        RECT localSrc{};
+        LPRECT pEffectiveSrc = lpSrcRect;
+        if (haveDest && fullTarget)
+        {
+            DDSURFACEDESC2 srcDesc{};
+            srcDesc.dwSize = sizeof(DDSURFACEDESC2);
+            if (SUCCEEDED(lpDDSrcSurface->GetSurfaceDesc(&srcDesc)))
+            {
+                localSrc = { 0, 0, static_cast<LONG>(srcDesc.dwWidth), static_cast<LONG>(srcDesc.dwHeight) };
+                pEffectiveSrc = &localSrc;
+            }
+        }
+
+        HRESULT hr = pOriginalDDS7Blt(g_pPresentBuf, pLocalDest, lpDDSrcSurface, pEffectiveSrc, dwFlags, lpDDBltFx);
+        if (SUCCEEDED(hr)) {
+            if (haveDest && !fullTarget) PresentWindowBuffer(&origDest);
+            else PresentWindowBuffer(nullptr);
+        }
+        return hr;
+    }
+
+    if (g_config.forceWindowed && lpDDSrcSurface != nullptr && lpDDSrcSurface != g_pBinkStagingSurf)
+    {
+        IDirectDrawSurface7* targetSurf = pSurf;
+        RECT localDest{};
+        RECT localSrc{};
+        LPRECT pEffectiveSrc = lpSrcRect;
+        bool haveDest = (lpDestRect != nullptr);
+
+        if (isFakeTarget || isWindowPrimary)
+        {
+            if (isFakeTarget && g_pFakeBackBuffer != nullptr)
+                targetSurf = g_pFakeBackBuffer;
+            if (haveDest)
+            {
+                if (pSurf == g_pFakePrimary)
+                    localDest = NormalizeDestRectForBackBuffer(*lpDestRect);
+                else
+                    localDest = *lpDestRect;
+            }
+        }
+        else if (haveDest)
+        {
+            // The game's own windowed path can blit title cards to its backbuffer too.
+            localDest = *lpDestRect;
+        }
+
+        if (haveDest && lpDDSrcSurface != g_pFakeBackBuffer)
+        {
+            if (lpSrcRect != nullptr)
+            {
                 localSrc = *lpSrcRect;
                 pEffectiveSrc = &localSrc;
             }
 
             int dstW = localDest.right - localDest.left;
             int dstH = localDest.bottom - localDest.top;
+            int targetW = static_cast<int>(g_reqWidth);
+            int targetH = static_cast<int>(g_reqHeight);
 
-            // Expand upscaled (>640x480) apology.tga / apology2.tga cards when blitted to g_pFakeBackBuffer or g_pFakePrimary,
-            // while leaving 640x480 loading_screen.tga unstretched!
-            if (lpDDSrcSurface != nullptr && (g_reqWidth > 640 || g_reqHeight > 480) &&
-                ((dstW == 640 && dstH == 480) || (dstW == static_cast<int>(g_reqWidth) && dstH == static_cast<int>(g_reqHeight))))
+            if (targetSurf == nullptr)
+                targetSurf = pSurf;
+            DDSURFACEDESC2 td{};
+            td.dwSize = sizeof(DDSURFACEDESC2);
+            if (targetSurf != nullptr && SUCCEEDED(targetSurf->GetSurfaceDesc(&td)) && td.dwWidth > 0 && td.dwHeight > 0)
+            {
+                targetW = static_cast<int>(td.dwWidth);
+                targetH = static_cast<int>(td.dwHeight);
+            }
+
+            // Expand upscaled (>640x480) apology.tga / apology2.tga cards when
+            // blitted at the 640x480 or window-size destination, while leaving
+            // the 640x480 loading_screen.tga unstretched.
+            bool cardBlit = (g_reqWidth > 640 || g_reqHeight > 480) &&
+                ((dstW == 640 && dstH == 480) ||
+                    (dstW == targetW && dstH == targetH));
+            if (cardBlit)
             {
                 DDSURFACEDESC2 srcDesc{};
                 srcDesc.dwSize = sizeof(DDSURFACEDESC2);
-                if (SUCCEEDED(lpDDSrcSurface->GetSurfaceDesc(&srcDesc))) {
-                    if (srcDesc.dwWidth > 640 || srcDesc.dwHeight > 480) {
-                        if (pEffectiveSrc != nullptr) {
-                            localSrc = { 0, 0, static_cast<LONG>(srcDesc.dwWidth), static_cast<LONG>(srcDesc.dwHeight) };
-                        }
-                        localDest = ComputeScaledTargetRect(static_cast<int>(g_reqWidth), static_cast<int>(g_reqHeight));
+                if (SUCCEEDED(lpDDSrcSurface->GetSurfaceDesc(&srcDesc)) &&
+                    (srcDesc.dwWidth > 640 || srcDesc.dwHeight > 480))
+                {
+                    if (lpSrcRect != nullptr)
+                    {
+                        localSrc = { 0, 0, static_cast<LONG>(srcDesc.dwWidth), static_cast<LONG>(srcDesc.dwHeight) };
+                    }
+                    localDest = ComputeScaledTargetRect(targetW, targetH);
+                    if (isWindowPrimary && g_ddHwnd && IsWindow(g_ddHwnd)) {
+                        POINT ptOrigin = { 0, 0 };
+                        ClientToScreen(g_ddHwnd, &ptOrigin);
+                        localDest.left += ptOrigin.x;
+                        localDest.right += ptOrigin.x;
+                        localDest.top += ptOrigin.y;
+                        localDest.bottom += ptOrigin.y;
                     }
                 }
             }
@@ -588,8 +915,11 @@ HRESULT STDMETHODCALLTYPE hkDDS7_Blt(
             return pOriginalDDS7Blt(targetSurf, &localDest, lpDDSrcSurface, pEffectiveSrc, dwFlags, lpDDBltFx);
         }
 
-        if (pSurf == g_pFakePrimary) {
-            return pOriginalDDS7Blt(targetSurf, nullptr, lpDDSrcSurface, lpSrcRect, dwFlags, lpDDBltFx);
+        if ((isFakeTarget || isWindowPrimary) && lpDDSrcSurface != g_pFakeBackBuffer)
+        {
+            if (!isWindowPrimary && pSurf == g_pFakePrimary && g_pFakeBackBuffer != nullptr)
+                return pOriginalDDS7Blt(g_pFakeBackBuffer, nullptr, lpDDSrcSurface, lpSrcRect, dwFlags, lpDDBltFx);
+            return pOriginalDDS7Blt(pSurf, nullptr, lpDDSrcSurface, lpSrcRect, dwFlags, lpDDBltFx);
         }
     }
     return pOriginalDDS7Blt(pSurf, lpDestRect, lpDDSrcSurface, lpSrcRect, dwFlags, lpDDBltFx);
@@ -599,6 +929,9 @@ HRESULT STDMETHODCALLTYPE hkDDS7_BltFast(
     IDirectDrawSurface7* pSurf, DWORD dwX, DWORD dwY, LPDIRECTDRAWSURFACE7 lpDDSrcSurface,
     LPRECT lpSrcRect, DWORD dwTrans)
 {
+    if (g_config.forceWindowed && g_gameWindowedPath && pSurf != nullptr && pSurf == g_pWindowPrimary) {
+        g_presBltFastWin++;
+    }
     if (g_config.forceWindowed && pSurf == g_pFakePrimary && g_pFakeBackBuffer != nullptr) {
         return pOriginalDDS7BltFast(g_pFakeBackBuffer, dwX, dwY, lpDDSrcSurface, lpSrcRect, dwTrans);
     }
@@ -608,8 +941,22 @@ HRESULT STDMETHODCALLTYPE hkDDS7_BltFast(
 HRESULT STDMETHODCALLTYPE hkDDS7_Lock(
     IDirectDrawSurface7* pSurf, LPRECT lpDestRect, LPDDSURFACEDESC2 lpDDSurfaceDesc, DWORD dwFlags, HANDLE hEvent)
 {
-    if (g_config.forceWindowed && pSurf != nullptr && pSurf != g_pBinkStagingSurf && g_pFakeBackBuffer != nullptr) {
-        bool isFake = (pSurf == g_pFakePrimary || pSurf == g_pFakeBackBuffer);
+    if (g_config.forceWindowed && g_gameWindowedPath && pSurf != nullptr && pSurf == g_pWindowPrimary) {
+        g_presLockWin++;
+        g_presLockRa = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(_ReturnAddress()));
+        g_presLockFlags = dwFlags;
+        if (lpDestRect != nullptr) {
+            g_presLockRect[0] = lpDestRect->left; g_presLockRect[1] = lpDestRect->top;
+            g_presLockRect[2] = lpDestRect->right; g_presLockRect[3] = lpDestRect->bottom;
+        }
+        else {
+            g_presLockRect[0] = g_presLockRect[1] = g_presLockRect[2] = g_presLockRect[3] = -1;
+        }
+        LogPresentStats();
+    }
+    if (g_config.forceWindowed && pSurf != nullptr && pSurf != g_pBinkStagingSurf) {
+        bool isFake = (pSurf == g_pFakePrimary || pSurf == g_pFakeBackBuffer) && g_pFakeBackBuffer != nullptr;
+        bool isWinPrim = (g_gameWindowedPath && g_presentCopyActive && g_pPresentBuf != nullptr && pSurf == g_pWindowPrimary);
         // Startopia copies Bink frames into a locked off-screen surface (the
         // game's own render target). Lock a Bink-sized staging surface instead
         // so the copy fills it edge to edge, then stretch it back on Unlock.
@@ -622,11 +969,26 @@ HRESULT STDMETHODCALLTYPE hkDDS7_Lock(
             if (EnsureBinkStagingSurface(bw, bh)) {
                 HRESULT hr = pOriginalDDS7Lock(g_pBinkStagingSurf, nullptr, lpDDSurfaceDesc, dwFlags, hEvent);
                 if (SUCCEEDED(hr)) {
-                    g_binkTargetSurf = isFake ? g_pFakeBackBuffer : pSurf;
+                    g_binkTargetSurf = isWinPrim ? g_pPresentBuf : (isFake ? g_pFakeBackBuffer : pSurf);
                     g_lockedToStaging = true;
                     return hr;
                 }
             }
+        }
+
+        if (isWinPrim) {
+            // Cursor / direct pixel draws on the primary go to the hidden copy.
+            if (lpDestRect != nullptr) {
+                RECT cr{};
+                GetClientScreenRect(cr);
+                RECT lr = *lpDestRect;
+                if ((cr.left > 0 || cr.top > 0) && lr.left >= cr.left && lr.top >= cr.top) {
+                    lr.left -= cr.left; lr.right -= cr.left;
+                    lr.top -= cr.top; lr.bottom -= cr.top;
+                }
+                return pOriginalDDS7Lock(g_pPresentBuf, &lr, lpDDSurfaceDesc, dwFlags, hEvent);
+            }
+            return pOriginalDDS7Lock(g_pPresentBuf, nullptr, lpDDSurfaceDesc, dwFlags, hEvent);
         }
 
         if (isFake) {
@@ -655,8 +1017,16 @@ HRESULT STDMETHODCALLTYPE hkDDS7_Unlock(IDirectDrawSurface7* pSurf, LPRECT lpRec
             if (SUCCEEDED(target->GetSurfaceDesc(&td)) && td.dwWidth > 0 && td.dwHeight > 0) {
                 fullDst = ComputeScaledTargetRect(static_cast<int>(td.dwWidth), static_cast<int>(td.dwHeight));
             }
+            bool toPresentCopy = (g_presentCopyActive && g_pPresentBuf != nullptr && target == g_pPresentBuf);
             pOriginalDDS7Blt(target, &fullDst, g_pBinkStagingSurf, nullptr, DDBLT_WAIT, nullptr);
+            if (toPresentCopy) PresentWindowBuffer(nullptr);
         }
+        return hr;
+    }
+    if (g_config.forceWindowed && g_gameWindowedPath && g_presentCopyActive && g_pPresentBuf != nullptr &&
+        pSurf == g_pWindowPrimary) {
+        HRESULT hr = pOriginalDDS7Unlock(g_pPresentBuf, lpRect);
+        PresentWindowBuffer(nullptr);
         return hr;
     }
     if (g_config.forceWindowed && pSurf == g_pFakePrimary && g_pFakeBackBuffer != nullptr) {
@@ -667,6 +1037,10 @@ HRESULT STDMETHODCALLTYPE hkDDS7_Unlock(IDirectDrawSurface7* pSurf, LPRECT lpRec
 
 HRESULT STDMETHODCALLTYPE hkDDS7_GetDC(IDirectDrawSurface7* pSurf, HDC* lphDC)
 {
+    if (g_config.forceWindowed && g_gameWindowedPath && g_presentCopyActive && g_pPresentBuf != nullptr &&
+        pSurf == g_pWindowPrimary) {
+        return pOriginalDDS7GetDC(g_pPresentBuf, lphDC);
+    }
     if (g_config.forceWindowed && pSurf == g_pFakePrimary && g_pFakeBackBuffer != nullptr) {
         return pOriginalDDS7GetDC(g_pFakeBackBuffer, lphDC);
     }
@@ -675,6 +1049,12 @@ HRESULT STDMETHODCALLTYPE hkDDS7_GetDC(IDirectDrawSurface7* pSurf, HDC* lphDC)
 
 HRESULT STDMETHODCALLTYPE hkDDS7_ReleaseDC(IDirectDrawSurface7* pSurf, HDC hDC)
 {
+    if (g_config.forceWindowed && g_gameWindowedPath && g_presentCopyActive && g_pPresentBuf != nullptr &&
+        pSurf == g_pWindowPrimary) {
+        HRESULT hr = pOriginalDDS7ReleaseDC(g_pPresentBuf, hDC);
+        PresentWindowBuffer(nullptr);
+        return hr;
+    }
     if (g_config.forceWindowed && pSurf == g_pFakePrimary && g_pFakeBackBuffer != nullptr) {
         return pOriginalDDS7ReleaseDC(g_pFakeBackBuffer, hDC);
     }
@@ -683,9 +1063,14 @@ HRESULT STDMETHODCALLTYPE hkDDS7_ReleaseDC(IDirectDrawSurface7* pSurf, HDC hDC)
 
 HRESULT STDMETHODCALLTYPE hkDDS7_Flip(IDirectDrawSurface7* pSurf, LPDIRECTDRAWSURFACE7 lpTargetOverride, DWORD dwFlags)
 {
+    if (g_config.forceWindowed) {
+        if (pSurf == g_pFakePrimary) g_presFlipFake++;
+        else g_presFlipOther++;
+        LogPresentStats();
+    }
     if (g_config.forceWindowed && pSurf == g_pFakePrimary && g_pFakeBackBuffer != nullptr) {
-        if (g_pDD7 && (dwFlags & DDFLIP_NOVSYNC) == 0) {
-            g_pDD7->WaitForVerticalBlank(DDWAITVB_BLOCKBEGIN, nullptr);
+        if ((dwFlags & DDFLIP_NOVSYNC) == 0) {
+            SyncPresent();
         }
         PresentBackBufferToWindow();
         return DD_OK;
@@ -718,6 +1103,36 @@ HRESULT STDMETHODCALLTYPE hkDDS7_Restore(IDirectDrawSurface7* pSurf)
     return hr;
 }
 
+static void InstallDDS7VtableHooks(IDirectDrawSurface7* sampleSurf)
+{
+    if (g_dds7VtableHooked || sampleSurf == nullptr) return;
+    void** surfVtable = *reinterpret_cast<void***>(sampleSurf);
+    if (surfVtable && surfVtable[5] && surfVtable[7] && surfVtable[11] && surfVtable[12] &&
+        surfVtable[17] && surfVtable[25] && surfVtable[26] && surfVtable[27] && surfVtable[32]) {
+        if (MH_CreateHook(surfVtable[5], reinterpret_cast<void*>(&hkDDS7_Blt), reinterpret_cast<LPVOID*>(&pOriginalDDS7Blt)) == MH_OK &&
+            MH_CreateHook(surfVtable[7], reinterpret_cast<void*>(&hkDDS7_BltFast), reinterpret_cast<LPVOID*>(&pOriginalDDS7BltFast)) == MH_OK &&
+            MH_CreateHook(surfVtable[11], reinterpret_cast<void*>(&hkDDS7_Flip), reinterpret_cast<LPVOID*>(&pOriginalDDS7Flip)) == MH_OK &&
+            MH_CreateHook(surfVtable[12], reinterpret_cast<void*>(&hkDDS7_GetAttachedSurface), reinterpret_cast<LPVOID*>(&pOriginalDDS7GetAttachedSurface)) == MH_OK &&
+            MH_CreateHook(surfVtable[17], reinterpret_cast<void*>(&hkDDS7_GetDC), reinterpret_cast<LPVOID*>(&pOriginalDDS7GetDC)) == MH_OK &&
+            MH_CreateHook(surfVtable[25], reinterpret_cast<void*>(&hkDDS7_Lock), reinterpret_cast<LPVOID*>(&pOriginalDDS7Lock)) == MH_OK &&
+            MH_CreateHook(surfVtable[26], reinterpret_cast<void*>(&hkDDS7_ReleaseDC), reinterpret_cast<LPVOID*>(&pOriginalDDS7ReleaseDC)) == MH_OK &&
+            MH_CreateHook(surfVtable[27], reinterpret_cast<void*>(&hkDDS7_Restore), reinterpret_cast<LPVOID*>(&pOriginalDDS7Restore)) == MH_OK &&
+            MH_CreateHook(surfVtable[32], reinterpret_cast<void*>(&hkDDS7_Unlock), reinterpret_cast<LPVOID*>(&pOriginalDDS7Unlock)) == MH_OK) {
+            MH_EnableHook(surfVtable[5]);
+            MH_EnableHook(surfVtable[7]);
+            MH_EnableHook(surfVtable[11]);
+            MH_EnableHook(surfVtable[12]);
+            MH_EnableHook(surfVtable[17]);
+            MH_EnableHook(surfVtable[25]);
+            MH_EnableHook(surfVtable[26]);
+            MH_EnableHook(surfVtable[27]);
+            MH_EnableHook(surfVtable[32]);
+            g_dds7VtableHooked = true;
+            LogDisplay("[DX7-HOOK] Hooked IDirectDrawSurface7 vtable.\n");
+        }
+    }
+}
+
 static void CreateOrResizeFakeBackBuffer(IDirectDraw7* pDD, DWORD width, DWORD height)
 {
     if (!pDD || !pOriginalDD7CreateSurface) return;
@@ -746,6 +1161,29 @@ static void CreateOrResizeFakeBackBuffer(IDirectDraw7* pDD, DWORD width, DWORD h
 HRESULT STDMETHODCALLTYPE hkDD7_CreateSurface(
     IDirectDraw7* pDD, LPDDSURFACEDESC2 lpDesc, LPDIRECTDRAWSURFACE7* lplpSurf, IUnknown* pUnk)
 {
+    if (g_gameWindowedPath) {
+        HRESULT wHr = pOriginalDD7CreateSurface(pDD, lpDesc, lplpSurf, pUnk);
+        if (SUCCEEDED(wHr) && lplpSurf && *lplpSurf) {
+            if (lpDesc && (lpDesc->ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)) {
+                g_pWindowPrimary = *lplpSurf;
+                if (g_pPresentBuf == nullptr) {
+                    DDSURFACEDESC2 bd{};
+                    bd.dwSize = sizeof(DDSURFACEDESC2);
+                    bd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+                    bd.dwWidth = (g_reqWidth > 0) ? g_reqWidth : 1920;
+                    bd.dwHeight = (g_reqHeight > 0) ? g_reqHeight : 1080;
+                    bd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY;
+                    HRESULT bhr = pOriginalDD7CreateSurface(pDD, &bd, &g_pPresentBuf, nullptr);
+                    if (SUCCEEDED(bhr) && g_pPresentBuf != nullptr) g_presentCopyActive = true;
+                    LogDisplay("[DX7-HOOK] Windowed-path present copy %ux%u hr=0x%08X\n",
+                        bd.dwWidth, bd.dwHeight, bhr);
+                }
+                LogDisplay("[DX7-HOOK] Windowed-path primary surface captured.\n");
+            }
+            InstallDDS7VtableHooks(*lplpSurf);
+        }
+        return wHr;
+    }
     if (g_config.forceWindowed && lpDesc && (lpDesc->ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)) {
         DDSURFACEDESC2 primDesc = *lpDesc;
         bool wantedBackBuffer = (primDesc.ddsCaps.dwCaps & (DDSCAPS_FLIP | DDSCAPS_COMPLEX)) != 0 ||
@@ -777,32 +1215,7 @@ HRESULT STDMETHODCALLTYPE hkDD7_CreateSurface(
             CreateOrResizeFakeBackBuffer(pDD, g_reqWidth, g_reqHeight);
         }
 
-        if (!g_dds7VtableHooked && g_pFakePrimary) {
-            void** surfVtable = *reinterpret_cast<void***>(g_pFakePrimary);
-            if (surfVtable && surfVtable[5] && surfVtable[7] && surfVtable[11] && surfVtable[12] &&
-                surfVtable[17] && surfVtable[25] && surfVtable[26] && surfVtable[27] && surfVtable[32]) {
-                if (MH_CreateHook(surfVtable[5], reinterpret_cast<void*>(&hkDDS7_Blt), reinterpret_cast<LPVOID*>(&pOriginalDDS7Blt)) == MH_OK &&
-                    MH_CreateHook(surfVtable[7], reinterpret_cast<void*>(&hkDDS7_BltFast), reinterpret_cast<LPVOID*>(&pOriginalDDS7BltFast)) == MH_OK &&
-                    MH_CreateHook(surfVtable[11], reinterpret_cast<void*>(&hkDDS7_Flip), reinterpret_cast<LPVOID*>(&pOriginalDDS7Flip)) == MH_OK &&
-                    MH_CreateHook(surfVtable[12], reinterpret_cast<void*>(&hkDDS7_GetAttachedSurface), reinterpret_cast<LPVOID*>(&pOriginalDDS7GetAttachedSurface)) == MH_OK &&
-                    MH_CreateHook(surfVtable[17], reinterpret_cast<void*>(&hkDDS7_GetDC), reinterpret_cast<LPVOID*>(&pOriginalDDS7GetDC)) == MH_OK &&
-                    MH_CreateHook(surfVtable[25], reinterpret_cast<void*>(&hkDDS7_Lock), reinterpret_cast<LPVOID*>(&pOriginalDDS7Lock)) == MH_OK &&
-                    MH_CreateHook(surfVtable[26], reinterpret_cast<void*>(&hkDDS7_ReleaseDC), reinterpret_cast<LPVOID*>(&pOriginalDDS7ReleaseDC)) == MH_OK &&
-                    MH_CreateHook(surfVtable[27], reinterpret_cast<void*>(&hkDDS7_Restore), reinterpret_cast<LPVOID*>(&pOriginalDDS7Restore)) == MH_OK &&
-                    MH_CreateHook(surfVtable[32], reinterpret_cast<void*>(&hkDDS7_Unlock), reinterpret_cast<LPVOID*>(&pOriginalDDS7Unlock)) == MH_OK) {
-                    MH_EnableHook(surfVtable[5]);
-                    MH_EnableHook(surfVtable[7]);
-                    MH_EnableHook(surfVtable[11]);
-                    MH_EnableHook(surfVtable[12]);
-                    MH_EnableHook(surfVtable[17]);
-                    MH_EnableHook(surfVtable[25]);
-                    MH_EnableHook(surfVtable[26]);
-                    MH_EnableHook(surfVtable[27]);
-                    MH_EnableHook(surfVtable[32]);
-                    g_dds7VtableHooked = true;
-                }
-            }
-        }
+        InstallDDS7VtableHooks(g_pFakePrimary);
         return DD_OK;
     }
 
@@ -953,14 +1366,25 @@ static void InstallHooks()
     }
 
     if (g_config.forceWindowed) {
-        // Do not touch the game's retail / windowed flags and do not change the
-        // command line. The game must start as stock retail and read its own
-        // arguments. The DirectDraw hooks below make the fullscreen mode work
-        // inside a borderless window of the configured size.
+        // Do not touch the game's retail flag and do not inject /r on the
+        // command line. Instead, force the per-build windowed display path
+        // when the game selects its Direct3D device. The DirectDraw hooks
+        // resize the window to the INI size before the game reads its client
+        // rect, so the game uses that size for its render target.
         DWORD gameTimeStamp = 0;
         const DisplayBuildProfile* build = DetectDisplayBuild(hExe, gameTimeStamp);
+        g_buildProfile = build;
         if (build != nullptr) {
             LogDisplay("[INIT] Detected game build %s (TimeStamp=0x%08X).\n", build->label, gameTimeStamp);
+            if (build->selectDeviceVA != 0 && pOriginalSelectDevice == nullptr) {
+                MH_STATUS selStatus = MH_CreateHook(
+                    reinterpret_cast<LPVOID>(build->selectDeviceVA),
+                    reinterpret_cast<LPVOID>(&hkSelectDevice),
+                    reinterpret_cast<LPVOID*>(&pOriginalSelectDevice));
+                LogDisplay("[DISPLAY] Device select hook at 0x%08X: %s\n",
+                    static_cast<unsigned>(build->selectDeviceVA),
+                    selStatus == MH_OK ? "OK" : "FAILED");
+            }
         }
         else {
             LogDisplay("[WARN] Unknown game build (TimeStamp=0x%08X); DirectDraw windowed hooks stay active.\n",
@@ -968,6 +1392,10 @@ static void InstallHooks()
         }
 
         HookModuleIAT(hExe, "USER32.dll", "SetWindowLongA", reinterpret_cast<void*>(&hkSetWindowLongA), reinterpret_cast<void**>(&pOriginalSetWindowLongA));
+        HookModuleIAT(hExe, "USER32.dll", "CreateWindowExA", reinterpret_cast<void*>(&hkCreateWindowExA), reinterpret_cast<void**>(&pOriginalCreateWindowExA));
+        if (!pOriginalCreateWindowExA) {
+            MH_CreateHookApi(L"user32.dll", "CreateWindowExA", reinterpret_cast<void*>(&hkCreateWindowExA), reinterpret_cast<LPVOID*>(&pOriginalCreateWindowExA));
+        }
         HookModuleIAT(hExe, "DDRAW.dll", "DirectDrawCreateEx", reinterpret_cast<void*>(&hkDirectDrawCreateEx), reinterpret_cast<void**>(&pOriginalDirectDrawCreateEx));
 
         if (pOriginalDirectDrawCreateEx == nullptr) {
