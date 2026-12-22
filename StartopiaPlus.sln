@@ -25,6 +25,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Utilities", "Utilities", "{
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Core", "Core", "{CA22891B-5F50-402A-B909-C5EDD76BD038}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "StartopiaGraphics", "StartopiaPluginsLoader\StartopiaGraphics\StartopiaGraphics.vcxproj", "{F499C7AE-E561-46EE-83B7-95734216001B}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Release|x86 = Release|x86
@@ -46,6 +48,8 @@ Global
 		{24C8E0F1-A3F6-42C5-A711-16583EED49F7}.Release|x86.Build.0 = Release|Win32
 		{F3C2A905-6057-48B5-BE8D-354E7406C841}.Release|x86.ActiveCfg = Release|Win32
 		{F3C2A905-6057-48B5-BE8D-354E7406C841}.Release|x86.Build.0 = Release|Win32
+		{F499C7AE-E561-46EE-83B7-95734216001B}.Release|x86.ActiveCfg = Release|Win32
+		{F499C7AE-E561-46EE-83B7-95734216001B}.Release|x86.Build.0 = Release|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -59,6 +63,7 @@ Global
 		{54F42553-CB34-44E9-B050-03891152FAA5} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{24C8E0F1-A3F6-42C5-A711-16583EED49F7} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{F3C2A905-6057-48B5-BE8D-354E7406C841} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{F499C7AE-E561-46EE-83B7-95734216001B} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {C7CF89B3-A2D3-463F-B28A-C7AFED9B37F4}
