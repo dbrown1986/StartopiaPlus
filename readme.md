@@ -1,6 +1,8 @@
 # Startopia+ (Startopia Plus) Modding Suite
 
-<img width="1664" height="2496" alt="StartopiaPlusCover" src="https://github.com/user-attachments/assets/2acc1b49-8445-4be0-b274-d6fad5122632" />
+<p align="center">
+  <img width="416" height="624" alt="StartopiaPlusCover" src="https://github.com/user-attachments/assets/2acc1b49-8445-4be0-b274-d6fad5122632" />
+</p>
 
 A comprehensive native C++ modding suite, binary patcher, plugin ecosystem, and standalone asset toolkit for Mucky Foot's 2001 sci-fi space station simulation, **Startopia** (targeting 1.00, 1.01, 1.01.1-b3, 1.01.1-b3_debug and 1.02).
 
@@ -95,8 +97,13 @@ An experimental interface and telemetry plugin aimed at exposing additional stat
 
 ### 9. `[*]` StartopiaGraphics (`StartopiaGraphics.dll`) — *Early Work*
 An experimental loader that will replace loading of SSM and DDT from a separate assets folder.
-* **Scope:** Designed to hook Startopia's asset loading routines to redirect SSM and DDT file requests to a separate assets folder, enabling easier modding and asset management.
+* **Scope:** Designed to hook Startopia's asset loading routines to redirect SSM and DDT file requests to a separate assets folder, enabling easier modding and asset management. This should increase vertices and texture definition.
 * **Current Status (`[*]`):** Very early work-in-progress; asset redirection hooks and loading logic are still under active development and may not be fully functional.
+
+<p align="center">
+  <img width="256" height="256" alt="gimp-3_9GsMGgnPPI" src="https://github.com/user-attachments/assets/39704bd4-632a-4efd-b72a-276fb786af87" />
+  <img width="256" height="256" alt="repaint-this-video-game-texture-as" src="https://github.com/user-attachments/assets/bc41ccf2-3727-4986-81a5-16b36e662836" />
+</p>
 
 ---
 
