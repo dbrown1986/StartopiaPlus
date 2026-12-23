@@ -104,6 +104,11 @@ An experimental loader that will replace loading of SSM and DDT from a separate 
   <img width="256" height="256" alt="gimp-3_9GsMGgnPPI" src="https://github.com/user-attachments/assets/39704bd4-632a-4efd-b72a-276fb786af87" />
   <img width="256" height="256" alt="repaint-this-video-game-texture-as" src="https://github.com/user-attachments/assets/bc41ccf2-3727-4986-81a5-16b36e662836" />
 </p>
+<p align="center">
+<img width="480" height="270" alt="startopia_7KP2GKG9SK" src="https://github.com/user-attachments/assets/c1eabedd-39b8-4e11-8749-beeb7b31d0c8" />
+<img width="480" height="270" alt="startopia_4jsiOLm9NU" src="https://github.com/user-attachments/assets/53fe0a91-37b6-400a-8a0b-9e554a03641c" />
+</p>
+
 
 ---
 
