@@ -35,7 +35,7 @@ The **Startopia+** suite modernizes Startopia's 2001 engine without breaking sto
 | Cheeseburger Debug Menu (`CheeseburgerMenu`) | ✅ |
 | Startopia Music Plugin (`StartopiaMusic`) | ✅ |
 | Startopia Display Plugin (`StartopiaDisplay`) | ✅ |
-| Quick Sandbox Plugin (`QuickSandbox`) | ⚠️ |
+| Quick Sandbox Plugin (`QuickSandbox`) | ✅ |
 | `WAVtoTFA` Converter | ✅ |
 | Startopia HUD Plugin (`StartopiaHUD`) | ✅ |
 | Graphics Overhaul (`StartopiaGraphics`) | ✅ |
@@ -102,7 +102,7 @@ A standalone display and window-management plugin extracted from the core menu m
 A fast-boot plugin designed to bypass frontend menus and drop directly into a Sandbox session:
 * **Command-Line Trigger:** Checks for `/sandbox` or `/sandbox:<id>` (defaulting to map `98`, or custom sector counts `90`–`93`) at launch; remains completely dormant during normal launches.
 * **Automated Profile & Menu Bypass:** Scans `Profiles\*` to bind the first available player profile (`DAT_009be2c0`) and hooks frontend initialization (`FUN_00585300`) right after `apology.tga` clears to transition straight into the station.
-* **Current Status (`[*]`):** Broken (I had it working, but changing sandbox options made it crash the game. Diagnosing how to get it to adapt to in-game sandbox option changes).
+* **Current Status (`[*]`):** Working.
 
 ### 8. `[*]` StartopiaHUD (`StartopiaHUD.dll`)
 An interface and telemetry plugin aimed at exposing additional station metrics and HUD enhancements:

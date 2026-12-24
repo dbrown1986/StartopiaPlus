@@ -42,24 +42,24 @@
 //      boot path: frontendInit(), profileLoad(0) and then startSandbox().
 //   2. The native startSandbox() opens the sandbox setup screen (the old
 //      pre-launch options panel), and that screen is not usable in retail.
-//      So we hook startSandbox. On the first call we first run the whole
-//      native startSandbox() (mission init, player mode, audio, frontend
-//      screen setup). Every side effect of the game's own path then happens.
-//      Right after it returns, we do the same work as the game's own Start
-//      button on the setup screen: clear the sandbox screen mode bit, set the
-//      frontend action code at +0x18 to 1 ("launch the selected mission") and
-//      the after-launch clean-up byte at +0x19, then call the frontend action
-//      dispatcher. The next frontend update closes the setup screen again
-//      through the normal clean-up path.
-//   3. The plugin adapts to the current sandbox settings. After the native
-//      startSandbox() calls, the plugin reads the mission that the game itself
-//      selected and keeps it, together with all settings the game loaded. It
-//      only writes a mission id when the user gave /sandbox:<id>, or when the
-//      game did not select a valid mission.
-//   4. When the sandbox starts, we clear the direct-start flag again. The game
-//      checks the same flag when it returns to the main menu after a restart
-//      of the session; if the flag stays set, the game re-runs startSandbox()
-//      instead of the main menu (black screen).
+//      So we hook startSandbox and do not run it. Instead we do the same work
+//      as the game's own Start button on that screen: select the mission,
+//      build the frontend screens with menuInit() (the direct-start branch
+//      skips it; without it the mission-start code draws text with a null
+//      font and crashes), clear the sandbox screen mode bit, set the frontend
+//      action bytes +0x18 = 1 ("launch") and +0x19 = 1 ("close screen"), and
+//      call the frontend action dispatcher at once. This jumps straight into
+//      the station.
+//   3. The plugin adapts to the current sandbox settings. It reads the mission
+//      the game itself selected (setup screen selector, loaded mission, or
+//      /sandbox:<id>) and keeps it. All other sandbox values (energy, economy,
+//      war, happiness) stay in the game's own globals loaded from the user
+//      profile and are never overwritten by the plugin.
+//   4. The plugin does not clear the direct-start flag at launch. The game
+//      reads the same flag on every frame of the loading screen (for the
+//      loading progress and loading tiles) and clears it itself when loading
+//      ends. Clearing it early skips that loading path and crashes in the text
+//      renderer.
 //   5. After the first launch both hooks only pass calls through and write a
 //      log line. This shows in QuickSandbox.log what the game does after the
 //      sandbox (menu, later mission starts) and helps to find a crash.
@@ -238,6 +238,7 @@ static volatile LONG g_vehCount = 0;
 using tBootStep       = void(__fastcall*)(void* ctx);
 using tStartSandbox   = void(__fastcall*)(unsigned char mode, unsigned char arg);
 using tActionDispatch = void(__fastcall*)(uintptr_t frontendMgr);
+using tMenuInit       = void(__thiscall*)(void* frontendMgr);
 using tInitMission    = void(__thiscall*)(void* pStruct, short missionId, int flag);
 using tInitMissionCustom = void(__thiscall*)(void* pStruct, const char* mapName, int flag);
 using tSelectorGet    = int(__fastcall*)(void* widget);
@@ -364,13 +365,42 @@ static LONG CALLBACK VectoredCrashLogger(PEXCEPTION_POINTERS info)
                 static_cast<unsigned>(ctx->Edi));
             CrashLogRaw(line);
 
-            // Dump the first 24 stack words. They usually hold return
+            // Walk the EBP frame chain and log the return address of each
+            // frame. This shows the game functions that called the crash.
+            {
+                unsigned frame = static_cast<unsigned>(ctx->Ebp);
+                for (int depth = 0; depth < 8; ++depth) {
+                    unsigned savedEbp = 0;
+                    unsigned retAddr = 0;
+                    bool ok = false;
+                    __try {
+                        if (frame >= 0x10000u && (frame & 3u) == 0u) {
+                            savedEbp = *reinterpret_cast<const unsigned*>(frame);
+                            retAddr = *reinterpret_cast<const unsigned*>(frame + 4);
+                            ok = true;
+                        }
+                    }
+                    __except (EXCEPTION_EXECUTE_HANDLER) {
+                        ok = false;
+                    }
+                    if (!ok || retAddr == 0) break;
+                    snprintf(line, sizeof(line),
+                        "[CRASH] FRAME+%d EBP=0x%08X RET=0x%08X (game+0x%08X)\r\n",
+                        depth, savedEbp, retAddr,
+                        static_cast<unsigned>(g_gameBase != 0 && retAddr >= g_gameBase ? retAddr - g_gameBase : 0));
+                    CrashLogRaw(line);
+                    if (savedEbp <= frame || savedEbp - frame > 0x100000u) break;
+                    frame = savedEbp;
+                }
+            }
+
+            // Dump the first 48 stack words. They usually hold return
             // addresses and arguments that show where the crash came from.
             const unsigned* stack = reinterpret_cast<const unsigned*>(ctx->Esp);
-            unsigned words[24];
+            unsigned words[48];
             bool stackOk = false;
             __try {
-                for (int i = 0; i < 24; ++i) {
+                for (int i = 0; i < 48; ++i) {
                     words[i] = stack[i];
                 }
                 stackOk = true;
@@ -379,7 +409,7 @@ static LONG CALLBACK VectoredCrashLogger(PEXCEPTION_POINTERS info)
                 stackOk = false;
             }
             if (stackOk) {
-                for (int i = 0; i < 24; i += 8) {
+                for (int i = 0; i < 48; i += 8) {
                     snprintf(line, sizeof(line),
                         "[CRASH] STACK+%02X: %08X %08X %08X %08X %08X %08X %08X %08X\r\n",
                         static_cast<unsigned>(i * 4), words[i], words[i + 1],
@@ -547,54 +577,20 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
         (unsigned)mode, (unsigned)arg, g_offsets.versionLabel);
 
     __try {
-        // 0. Clear the native direct-start flag. The boot path has already
-        //    taken its direct branch by now. On 1.00 the game checks this same
-        //    flag again when it rebuilds the session on quit to the main menu;
-        //    if the flag is still 1, it calls startSandbox() again instead of
-        //    showing the menu, which ends in a black screen.
-        if (g_offsets.directFlag != 0) {
-            unsigned before = (unsigned)*reinterpret_cast<volatile unsigned char*>(g_offsets.directFlag);
-            *reinterpret_cast<volatile unsigned char*>(g_offsets.directFlag) = 0;
-            LogQuickSandbox("[INFO] Direct-start flag cleared on %s (before=%u, after=%u).",
-                g_offsets.versionLabel, before,
-                (unsigned)*reinterpret_cast<volatile unsigned char*>(g_offsets.directFlag));
-        }
+        // 0. Do NOT clear the native direct-start flag here. The game reads
+        //    the same flag on every frame of the loading screen and clears it
+        //    itself when loading ends. Clearing it early skips the loading
+        //    path and crashes in the text renderer (null font).
+        LogQuickSandbox("[INFO] Direct-start flag on %s is %u (kept for the loading path).",
+            g_offsets.versionLabel,
+            (unsigned)*reinterpret_cast<volatile unsigned char*>(g_offsets.directFlag));
 
-        // 1. Run the whole native startSandbox() first. It sets the mission,
-        //    player mode, audio state, the sandbox screen fields and opens the
-        //    setup screen. Skipping this work leaves game state behind that
-        //    breaks a later manual sandbox start from the main menu.
-        LogQuickSandbox("[INFO] Calling native startSandbox(%u,%u) on %s.",
-            (unsigned)mode, (unsigned)arg, g_offsets.versionLabel);
-        if (oStartSandbox) {
-            oStartSandbox(mode, arg);
-        }
-        LogQuickSandbox("[INFO] Native startSandbox(%u,%u) returned on %s.",
-            (unsigned)mode, (unsigned)arg, g_offsets.versionLabel);
-
-        // 2. Read the mission that native startSandbox() wrote. The native
-        //    function always writes its default (98), so this is logged for
-        //    reference only.
-        short liveMissionId = 0;
-        __try {
-            if (g_offsets.missionStruct != 0) {
-                liveMissionId = *reinterpret_cast<short*>(g_offsets.missionStruct + 4);
-            }
-            else if (g_offsets.missionIdGlobal != 0) {
-                liveMissionId = static_cast<short>(*reinterpret_cast<int*>(g_offsets.missionIdGlobal));
-            }
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
-            liveMissionId = 0;
-        }
-        LogQuickSandbox("[INFO] Mission after native startSandbox on %s: id=%d.",
-            g_offsets.versionLabel, (int)liveMissionId);
-
-        // 3. Read the mission that the sandbox setup screen selected. This is
-        //    the same widget and getter that the game's own "Start" action
-        //    (screen action 0x0B) uses. It returns 100 for a custom map, where
-        //    the custom map name comes from the second getter. This keeps the
-        //    mission and settings chosen in the game instead of forcing 98.
+        // 1. Read the frontend manager and the mission that the sandbox setup
+        //    screen selected. This is the same widget and getter that the
+        //    game's own "Start" action (screen action 0x0B) uses. It returns
+        //    100 for a custom map, where the custom map name comes from the
+        //    second getter. On a direct start the menu was skipped, so the
+        //    widget can be null; then the game's own mission is used.
         uintptr_t frontendMgr = 0;
         if (g_offsets.frontendMgr != 0) {
             frontendMgr = *reinterpret_cast<uintptr_t*>(g_offsets.frontendMgr);
@@ -657,13 +653,32 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
             }
         }
         else {
-            LogQuickSandbox("[WARN] No selector getter for %s; using native mission %d.",
-                g_offsets.versionLabel, (int)liveMissionId);
+            LogQuickSandbox("[WARN] No selector getter for %s; using the game mission.",
+                g_offsets.versionLabel);
         }
 
-        // 4. Pick the mission: /sandbox:<id> wins, then the setup screen
-        //    selection, then the mission native startSandbox() wrote, then the
-        //    default. Write it only when it differs from the native value.
+        // 2. Read the mission that the game already has loaded (if any).
+        short liveMissionId = 0;
+        __try {
+            if (g_offsets.missionStruct != 0) {
+                liveMissionId = *reinterpret_cast<short*>(g_offsets.missionStruct + 4);
+            }
+            else if (g_offsets.missionIdGlobal != 0) {
+                liveMissionId = static_cast<short>(*reinterpret_cast<int*>(g_offsets.missionIdGlobal));
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            liveMissionId = 0;
+        }
+        LogQuickSandbox("[INFO] Mission loaded by the game on %s: id=%d.",
+            g_offsets.versionLabel, (int)liveMissionId);
+
+        // 3. Pick the mission: /sandbox:<id> wins, then the setup screen
+        //    selector, then the mission the game already loaded, then the
+        //    default. Other sandbox rule values (energy, economy, war,
+        //    happiness) are stored in the game's own globals loaded from the
+        //    user profile; the plugin never writes them, so the user's
+        //    sandbox settings stay in effect.
         short chosenId = 0;
         const char* chosenSource = "none";
         bool chosenIsCustom = false;
@@ -681,13 +696,13 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
         }
         else if (IsValidMissionId(liveMissionId)) {
             chosenId = liveMissionId;
-            chosenSource = "native startSandbox";
+            chosenSource = "game mission";
         }
         else {
             chosenId = g_targetSandboxId;
             chosenSource = "default";
         }
-        LogQuickSandbox("[INFO] Chosen mission %d from %s on %s (selector=%d, native=%d, custom=%d).",
+        LogQuickSandbox("[INFO] Chosen mission %d from %s on %s (selector=%d, loaded=%d, custom=%d).",
             (int)chosenId, chosenSource, g_offsets.versionLabel,
             selectorId, (int)liveMissionId, chosenIsCustom ? 1 : 0);
 
@@ -734,6 +749,36 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
         LogQuickSandbox("[INFO] Mission after adaptation on %s: id=%d.",
             g_offsets.versionLabel, (int)missionAfter);
 
+        // 4. Build the frontend screens. The native direct-start branch skips
+        //    menuInit (FUN_00585300), so the frontend screens and their fonts
+        //    stay unbuilt. The mission-start code then draws text with a null
+        //    font and crashes. Run menuInit here, as a normal boot does before
+        //    the menu, then set the mission again in case it was reset.
+        if (frontendMgr != 0 && g_offsets.menuInit != 0) {
+            __try {
+                auto MenuInit = reinterpret_cast<tMenuInit>(g_offsets.menuInit);
+                MenuInit(reinterpret_cast<void*>(frontendMgr));
+                LogQuickSandbox("[INFO] menuInit(0x%08X) called on %s.",
+                    (unsigned)frontendMgr, g_offsets.versionLabel);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                LogQuickSandbox("[WARN] Exception 0x%08X in menuInit on %s.",
+                    static_cast<unsigned int>(GetExceptionCode()), g_offsets.versionLabel);
+            }
+
+            if (chosenIsCustom) {
+                auto InitCustom = reinterpret_cast<tInitMissionCustom>(g_offsets.initMissionCustom);
+                InitCustom(reinterpret_cast<void*>(g_offsets.missionStruct), customMapName, 0);
+            }
+            else if (g_offsets.initMission != 0 && g_offsets.missionStruct != 0) {
+                auto InitMission = reinterpret_cast<tInitMission>(g_offsets.initMission);
+                InitMission(reinterpret_cast<void*>(g_offsets.missionStruct), chosenId, 0);
+            }
+            else if (g_offsets.missionIdGlobal != 0) {
+                *reinterpret_cast<int*>(g_offsets.missionIdGlobal) = chosenId;
+            }
+        }
+
         // 5. Clear the sandbox setup screen mode bit, as the menu does.
         if (g_offsets.modeFlags != 0) {
             uint32_t before = *reinterpret_cast<volatile uint32_t*>(g_offsets.modeFlags);
@@ -743,13 +788,14 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
                 g_offsets.versionLabel, (unsigned)before, (unsigned)after);
         }
 
-        // 6. Queue the start the same way the game's own "Start" action
-        //    (action 0x0B) does: set +0x18 (launch mission) and +0x19 (close
-        //    screens and reset the screen list), then return. The frontend
-        //    update runs the clean-up first and the mission start after that.
-        //    Do NOT call the action 1 dispatch here. Calling it inside the
-        //    startSandbox hook starts the mission while the setup screen is
-        //    still open and crashes the text renderer (null font object).
+        // 5. Jump straight into the station: set the frontend action byte at
+        //    +0x18 to 1 ("launch the mission now") and call the frontend
+        //    action dispatcher, exactly like the working direct launch.
+        //    Do NOT call the native startSandbox first: it opens the old
+        //    sandbox setup screen state (and the /l LAN-style screen) and
+        //    running the action while that screen is open crashes the text
+        //    renderer. Set only +0x18; +0x19 is the setup screen clean-up and
+        //    is not used because that screen is never opened here.
         if (frontendMgr != 0 && g_offsets.actionDispatch != 0) {
             g_hasLaunched = true;
             LogQuickSandbox("[OK] Starting Sandbox %d directly on %s (skipping the setup screen).",
@@ -759,10 +805,14 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
                 (unsigned)*reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x19),
                 (unsigned)*reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x18));
 
-            // Same two bytes that the game's own "Start" action sets.
             *reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x18) = 1;
+            // The game's own Start action (frontend message 0x0B) also sets
+            // +0x19 = 1. The next frontend update then closes the active
+            // screen before the mission starts.
             *reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x19) = 1;
-            LogQuickSandbox("[OK] Mission start queued on %s; the frontend update will close screens and start the mission.",
+            auto Dispatch = reinterpret_cast<tActionDispatch>(g_offsets.actionDispatch);
+            Dispatch(frontendMgr);
+            LogQuickSandbox("[INFO] Frontend action 1 dispatch returned on %s.",
                 g_offsets.versionLabel);
             return;
         }
