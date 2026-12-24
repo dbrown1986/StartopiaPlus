@@ -1,0 +1,51 @@
+# CMake
+build/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+CMakeScripts/
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+CMakeUserPresets.json
+
+# Ninja / Make
+.ninja_deps
+.ninja_log
+build.ninja
+Makefile
+
+# Visual Studio / MSVC
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.VC.db
+*.VC.VC.opendb
+*.aps
+ipch/
+[Dd]ebug/
+[Rr]elease/
+x86/
+x64/
+[Ww][Ii][Nn]32/
+
+# Compiled Objects & Artifacts
+*.obj
+*.o
+*.ilk
+*.pdb
+*.pch
+*.ipdb
+*.iobj
+*.lib
+*.a
+*.exp
+*.dll
+*.exe
+*.so
+*.dylib
