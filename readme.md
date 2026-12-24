@@ -159,6 +159,8 @@ StartopiaPlus uses **CMake 3.20+** with `CMakePresets.json` and builds **strictl
 | `ninja-release` | MSYS2 MinGW32 (`i686-w64-mingw32-gcc`, Ninja) | `build/ninja-release/Release/` |
 | `llvm-mingw-x86` | `llvm-mingw` (Clang 32-bit, Ninja) | `build/llvm-mingw-x86/Release/` |
 
+**PLEASE NOTE:** The CMake files provided have only been configured for MSVC, GCC and Clang. If you have knowledge on porting (or backporting) to other compilers, please feel free to fork and submit a push request.
+
 ### Quick Build (`build.bat`)
 Run **`build.bat`** from the repository root to choose a toolchain interactively (`[1]` MSVC 2022, `[2]` Ninja + GCC, `[3]` Ninja + Clang). Output is streamed live to the console and saved to a matching `.log` file.
 

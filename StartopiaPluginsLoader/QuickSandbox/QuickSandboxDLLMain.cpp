@@ -15,7 +15,11 @@
     #ifndef EXCEPTION_EXECUTE_HANDLER
         #define EXCEPTION_EXECUTE_HANDLER 1
     #endif
-    #define GetExceptionCode() 0
+    // MinGW / llvm-mingw already define GetExceptionCode (via <excpt.h>).
+    // Only add a fallback when the header did not provide it.
+    #ifndef GetExceptionCode
+        #define GetExceptionCode() 0
+    #endif
 #endif
 
 // ==============================================================================
@@ -80,9 +84,13 @@ struct GameOffsets {
     uintptr_t modeFlags;        // flags int; bit 2 = sandbox setup screen
 
     // Mission selection:
-    uintptr_t initMission;      // void __thiscall (void* pStruct, short id, int flag); 0 = none
-    uintptr_t missionIdGlobal;  // int mission id global used by 1.00; 0 = unused
-    uintptr_t missionStruct;    // live mission descriptor; 0 = unused
+    uintptr_t initMission;       // void __thiscall (void* pStruct, short id, int flag); 0 = none
+    uintptr_t initMissionCustom; // void __thiscall (void* pStruct, char* map, int flag); 0 = none
+    uintptr_t missionIdGlobal;   // int mission id global used by 1.00; 0 = unused
+    uintptr_t missionStruct;     // live mission descriptor; 0 = unused
+    uintptr_t selectorGet;       // int __fastcall (void* widget) -> mission id (100 = custom)
+    uintptr_t selectorGetCustom; // char* __fastcall (void* widget) -> custom map name; 0 = none
+    uintptr_t selectorMap;       // byte table mapped by the game for ids outside 30..39; 0 = none
 
     // 16 bytes inside menuInit, relative to the function start. This is used to
     // identify the build by code, not by its PE header.
@@ -105,8 +113,12 @@ static const GameOffsets OFFSETS_RETAIL_1_00 = {
     0x0057CF80,     // actionDispatch FUN_0057cf80
     0x0077EA20,     // modeFlags      _DAT_0077ea20
     0x00000000,     // initMission    none (1.00 uses the mission id global)
+    0x00000000,     // initMissionCustom none
     0x007FF4EC,     // missionIdGlobal DAT_007ff4ec
     0x00000000,     // missionStruct  none
+    0x0058A350,     // selectorGet    FUN_0058a350
+    0x00000000,     // selectorGetCustom none
+    0x007908A8,     // selectorMap    DAT_007908a8
     0x68, { 0xFF, 0x50, 0x58, 0xA1, 0x70, 0xC2, 0x9F, 0x00, 0x3B, 0xC3, 0x74, 0x0E, 0x89, 0x58, 0x24, 0x8B },
 };
 
@@ -125,8 +137,12 @@ static const GameOffsets OFFSETS_STEAM_1_01 = {
     0x005861B0,     // actionDispatch FUN_005861b0
     0x0078AD50,     // modeFlags      _DAT_0078ad50
     0x004BC160,     // initMission    FUN_004bc160
+    0x004BC190,     // initMissionCustom FUN_004bc190
     0x00000000,     // missionIdGlobal unused
     0x008EF250,     // missionStruct  DAT_008ef250
+    0x00594430,     // selectorGet    FUN_00594430
+    0x00594480,     // selectorGetCustom FUN_00594480
+    0x00000000,     // selectorMap    none
     0x68, { 0xFF, 0x50, 0x58, 0xA1, 0x80, 0x95, 0xA0, 0x00, 0x3B, 0xC3, 0x74, 0x0E, 0x89, 0x58, 0x24, 0x8B },
 };
 
@@ -145,8 +161,12 @@ static const GameOffsets OFFSETS_1_01_1_B3 = {
     0x005B63D0,     // actionDispatch FUN_005b63d0
     0x0081487C,     // modeFlags      DAT_0081487c
     0x005EA5E0,     // initMission    FUN_005ea5e0
+    0x005EA610,     // initMissionCustom FUN_005ea610
     0x00000000,     // missionIdGlobal unused
     0x00B7F5E8,     // missionStruct  DAT_00b7f5e8
+    0x005EBD60,     // selectorGet    FUN_005ebd60
+    0x005EBDB0,     // selectorGetCustom FUN_005ebdb0
+    0x00000000,     // selectorMap    none
     0x6C, { 0xFF, 0x50, 0x58, 0xA1, 0x4C, 0x1F, 0xA8, 0x00, 0x85, 0xC0, 0x74, 0x12, 0xC7, 0x40, 0x24, 0x00 },
 };
 
@@ -165,8 +185,12 @@ static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
     0x005B9ED0,     // actionDispatch FUN_005b9ed0
     0x0082188C,     // modeFlags      DAT_0082188c
     0x005EEE30,     // initMission    FUN_005eee30
+    0x005EEE60,     // initMissionCustom FUN_005eee60
     0x00000000,     // missionIdGlobal unused
     0x00B8CB48,     // missionStruct  DAT_00b8cb48
+    0x005F05C0,     // selectorGet    FUN_005f05c0
+    0x005F0610,     // selectorGetCustom FUN_005f0610
+    0x00000000,     // selectorMap    none
     0x6C, { 0xFF, 0x50, 0x58, 0xA1, 0x9C, 0xF4, 0xA8, 0x00, 0x85, 0xC0, 0x74, 0x12, 0xC7, 0x40, 0x24, 0x00 },
 };
 
@@ -185,8 +209,12 @@ static const GameOffsets OFFSETS_1_02_EXP = {
     0x005B7020,     // actionDispatch FUN_005b7020
     0x00906FE8,     // modeFlags      DAT_00906fe8
     0x004D9700,     // initMission    FUN_004d9700
+    0x004D9740,     // initMissionCustom FUN_004d9740
     0x00000000,     // missionIdGlobal unused
     0x00A48328,     // missionStruct  DAT_00a48328
+    0x005C4790,     // selectorGet    FUN_005c4790
+    0x005C4890,     // selectorGetCustom FUN_005c4890
+    0x00000000,     // selectorMap    none
     0xBF, { 0x52, 0x58, 0x83, 0x3D, 0xB4, 0xB4, 0xAC, 0x00, 0x00, 0x74, 0x1D, 0xA1, 0xB4, 0xB4, 0xAC, 0x00 },
 };
 
@@ -202,11 +230,18 @@ static short g_targetSandboxId = 98; // 0x62 = standard Sandbox
 static HMODULE g_hSelfModule = nullptr;
 static char g_gameDir[MAX_PATH] = {};
 static char g_pluginDir[MAX_PATH] = {};
+static uintptr_t g_gameBase = 0;
+static PVOID g_vehHandle = nullptr;
+static volatile LONG g_vehLock = 0;
+static volatile LONG g_vehCount = 0;
 
 using tBootStep       = void(__fastcall*)(void* ctx);
 using tStartSandbox   = void(__fastcall*)(unsigned char mode, unsigned char arg);
 using tActionDispatch = void(__fastcall*)(uintptr_t frontendMgr);
 using tInitMission    = void(__thiscall*)(void* pStruct, short missionId, int flag);
+using tInitMissionCustom = void(__thiscall*)(void* pStruct, const char* mapName, int flag);
+using tSelectorGet    = int(__fastcall*)(void* widget);
+using tSelectorGetCustom = char*(__fastcall*)(void* widget);
 
 static tBootStep     oBootStep = nullptr;
 static tStartSandbox oStartSandbox = nullptr;
@@ -256,6 +291,114 @@ static void LogQuickSandbox(const char* fmt, ...)
     fprintf(f, "\n");
     fflush(f);
     fclose(f);
+}
+
+// ==============================================================================
+// Crash Logger (vectored exception handler)
+// ==============================================================================
+// The plugin calls into game code. If the game crashes after the direct start,
+// the faulting address and registers are written to QuickSandbox.log. This
+// works without SEH so MinGW and Clang builds also get the crash details.
+static void CrashLogRaw(const char* text)
+{
+    char logPath[MAX_PATH];
+    snprintf(logPath, sizeof(logPath), "%s\\QuickSandbox.log", g_pluginDir);
+    HANDLE h = CreateFileA(logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(h, text, static_cast<DWORD>(strlen(text)), &written, NULL);
+    CloseHandle(h);
+}
+
+static LONG CALLBACK VectoredCrashLogger(PEXCEPTION_POINTERS info)
+{
+    if (info == nullptr || info->ExceptionRecord == nullptr) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (InterlockedIncrement(&g_vehLock) != 1) {
+        InterlockedDecrement(&g_vehLock);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    LONG count = InterlockedIncrement(&g_vehCount);
+    if (count <= 25) {
+        const EXCEPTION_RECORD* er = info->ExceptionRecord;
+        uintptr_t addr = reinterpret_cast<uintptr_t>(er->ExceptionAddress);
+        char line[352];
+
+        if (g_gameBase != 0 && addr >= g_gameBase) {
+            snprintf(line, sizeof(line),
+                "[CRASH] Exception 0x%08X at 0x%08X (game+0x%08X), flags=0x%08X.\r\n",
+                static_cast<unsigned>(er->ExceptionCode), static_cast<unsigned>(addr),
+                static_cast<unsigned>(addr - g_gameBase), static_cast<unsigned>(er->ExceptionFlags));
+        }
+        else {
+            snprintf(line, sizeof(line),
+                "[CRASH] Exception 0x%08X at 0x%08X, flags=0x%08X.\r\n",
+                static_cast<unsigned>(er->ExceptionCode), static_cast<unsigned>(addr),
+                static_cast<unsigned>(er->ExceptionFlags));
+        }
+        CrashLogRaw(line);
+
+        if (er->ExceptionCode == 0xC0000005u && er->NumberParameters >= 2) {
+            const char* op = "reading";
+            if (er->ExceptionInformation[0] == 1) op = "writing";
+            else if (er->ExceptionInformation[0] == 8) op = "executing";
+            snprintf(line, sizeof(line),
+                "[CRASH] Access violation (%s) at 0x%08X, thread %u.\r\n",
+                op, static_cast<unsigned>(er->ExceptionInformation[1]),
+                static_cast<unsigned>(GetCurrentThreadId()));
+            CrashLogRaw(line);
+        }
+
+#if defined(_M_IX86) || defined(__i386__)
+        const CONTEXT* ctx = info->ContextRecord;
+        if (ctx != nullptr) {
+            snprintf(line, sizeof(line),
+                "[CRASH] EIP=0x%08X ESP=0x%08X EBP=0x%08X EAX=0x%08X EBX=0x%08X ECX=0x%08X EDX=0x%08X ESI=0x%08X EDI=0x%08X\r\n",
+                static_cast<unsigned>(ctx->Eip), static_cast<unsigned>(ctx->Esp),
+                static_cast<unsigned>(ctx->Ebp), static_cast<unsigned>(ctx->Eax),
+                static_cast<unsigned>(ctx->Ebx), static_cast<unsigned>(ctx->Ecx),
+                static_cast<unsigned>(ctx->Edx), static_cast<unsigned>(ctx->Esi),
+                static_cast<unsigned>(ctx->Edi));
+            CrashLogRaw(line);
+
+            // Dump the first 24 stack words. They usually hold return
+            // addresses and arguments that show where the crash came from.
+            const unsigned* stack = reinterpret_cast<const unsigned*>(ctx->Esp);
+            unsigned words[24];
+            bool stackOk = false;
+            __try {
+                for (int i = 0; i < 24; ++i) {
+                    words[i] = stack[i];
+                }
+                stackOk = true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                stackOk = false;
+            }
+            if (stackOk) {
+                for (int i = 0; i < 24; i += 8) {
+                    snprintf(line, sizeof(line),
+                        "[CRASH] STACK+%02X: %08X %08X %08X %08X %08X %08X %08X %08X\r\n",
+                        static_cast<unsigned>(i * 4), words[i], words[i + 1],
+                        words[i + 2], words[i + 3], words[i + 4], words[i + 5],
+                        words[i + 6], words[i + 7]);
+                    CrashLogRaw(line);
+                }
+            }
+        }
+#endif
+    }
+
+    InterlockedDecrement(&g_vehLock);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static bool IsValidMissionId(int id)
+{
+    return id >= 1 && id <= 100;
 }
 
 // ==============================================================================
@@ -400,6 +543,9 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
         return;
     }
 
+    LogQuickSandbox("[INFO] hkStartSandbox(%u,%u) entered on %s.",
+        (unsigned)mode, (unsigned)arg, g_offsets.versionLabel);
+
     __try {
         // 0. Clear the native direct-start flag. The boot path has already
         //    taken its direct branch by now. On 1.00 the game checks this same
@@ -407,24 +553,28 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
         //    if the flag is still 1, it calls startSandbox() again instead of
         //    showing the menu, which ends in a black screen.
         if (g_offsets.directFlag != 0) {
+            unsigned before = (unsigned)*reinterpret_cast<volatile unsigned char*>(g_offsets.directFlag);
             *reinterpret_cast<volatile unsigned char*>(g_offsets.directFlag) = 0;
+            LogQuickSandbox("[INFO] Direct-start flag cleared on %s (before=%u, after=%u).",
+                g_offsets.versionLabel, before,
+                (unsigned)*reinterpret_cast<volatile unsigned char*>(g_offsets.directFlag));
         }
 
         // 1. Run the whole native startSandbox() first. It sets the mission,
         //    player mode, audio state, the sandbox screen fields and opens the
         //    setup screen. Skipping this work leaves game state behind that
         //    breaks a later manual sandbox start from the main menu.
+        LogQuickSandbox("[INFO] Calling native startSandbox(%u,%u) on %s.",
+            (unsigned)mode, (unsigned)arg, g_offsets.versionLabel);
         if (oStartSandbox) {
             oStartSandbox(mode, arg);
         }
-        LogQuickSandbox("[INFO] Native startSandbox(%u,%u) finished on %s.",
+        LogQuickSandbox("[INFO] Native startSandbox(%u,%u) returned on %s.",
             (unsigned)mode, (unsigned)arg, g_offsets.versionLabel);
 
-        // 2. Read the mission that the game selected in native startSandbox.
-        //    With plain /sandbox, keep that selection so that changes in the
-        //    sandbox settings (mission, options, rules) are always used. Write
-        //    a mission id only for /sandbox:<id> or when the game did not
-        //    select a valid mission.
+        // 2. Read the mission that native startSandbox() wrote. The native
+        //    function always writes its default (98), so this is logged for
+        //    reference only.
         short liveMissionId = 0;
         __try {
             if (g_offsets.missionStruct != 0) {
@@ -437,54 +587,182 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
         __except (EXCEPTION_EXECUTE_HANDLER) {
             liveMissionId = 0;
         }
-        LogQuickSandbox("[INFO] Mission selected by the game on %s: id=%d (requested id=%d, explicit=%d).",
-            g_offsets.versionLabel, (int)liveMissionId, (int)g_targetSandboxId, g_missionIdExplicit ? 1 : 0);
+        LogQuickSandbox("[INFO] Mission after native startSandbox on %s: id=%d.",
+            g_offsets.versionLabel, (int)liveMissionId);
 
-        if (g_missionIdExplicit || liveMissionId <= 0) {
+        // 3. Read the mission that the sandbox setup screen selected. This is
+        //    the same widget and getter that the game's own "Start" action
+        //    (screen action 0x0B) uses. It returns 100 for a custom map, where
+        //    the custom map name comes from the second getter. This keeps the
+        //    mission and settings chosen in the game instead of forcing 98.
+        uintptr_t frontendMgr = 0;
+        if (g_offsets.frontendMgr != 0) {
+            frontendMgr = *reinterpret_cast<uintptr_t*>(g_offsets.frontendMgr);
+        }
+        uint32_t modeFlagsBefore = 0;
+        if (g_offsets.modeFlags != 0) {
+            modeFlagsBefore = *reinterpret_cast<volatile uint32_t*>(g_offsets.modeFlags);
+        }
+        LogQuickSandbox("[INFO] Frontend manager on %s: 0x%08X, modeFlags before = 0x%08X.",
+            g_offsets.versionLabel, (unsigned)frontendMgr, (unsigned)modeFlagsBefore);
+
+        int selectorId = -1;
+        char customMapName[260];
+        customMapName[0] = '\0';
+        bool customMapIsString = false;
+
+        if (frontendMgr != 0 && g_offsets.selectorGet != 0) {
+            uintptr_t widget = 0;
+            __try {
+                widget = *reinterpret_cast<uintptr_t*>(frontendMgr + 0xa3);
+                if (widget != 0) {
+                    auto GetSelection = reinterpret_cast<tSelectorGet>(g_offsets.selectorGet);
+                    selectorId = GetSelection(reinterpret_cast<void*>(widget));
+                    LogQuickSandbox("[INFO] Mission selector widget 0x%08X returned id %d on %s.",
+                        (unsigned)widget, selectorId, g_offsets.versionLabel);
+
+                    if (selectorId == 100 && g_offsets.selectorGetCustom != 0) {
+                        auto GetCustom = reinterpret_cast<tSelectorGetCustom>(g_offsets.selectorGetCustom);
+                        const char* name = GetCustom(reinterpret_cast<void*>(widget));
+                        LogQuickSandbox("[INFO] Custom map string pointer on %s: 0x%08X.",
+                            g_offsets.versionLabel, (unsigned)(uintptr_t)name);
+                        if (name != nullptr) {
+                            strncpy(customMapName, name, sizeof(customMapName) - 1);
+                            customMapName[sizeof(customMapName) - 1] = '\0';
+                            customMapIsString = true;
+                        }
+                    }
+
+                    // 1.00 maps some list ids through a byte table, exactly as
+                    // its own action 0x0B does.
+                    if (g_offsets.selectorMap != 0 && selectorId >= 0 && selectorId < 256 &&
+                        (selectorId < 0x1e || selectorId > 0x27)) {
+                        int mapped = (int)*reinterpret_cast<const unsigned char*>(
+                            g_offsets.selectorMap + (uintptr_t)selectorId);
+                        LogQuickSandbox("[INFO] Selector map on %s: id %d -> %d.",
+                            g_offsets.versionLabel, selectorId, mapped);
+                        selectorId = mapped;
+                    }
+                }
+                else {
+                    LogQuickSandbox("[WARN] Selector widget at frontend manager +0xA3 is null on %s.",
+                        g_offsets.versionLabel);
+                }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                LogQuickSandbox("[ERROR] Exception 0x%08X while reading the mission selector on %s.",
+                    static_cast<unsigned int>(GetExceptionCode()), g_offsets.versionLabel);
+                selectorId = -1;
+                customMapIsString = false;
+            }
+        }
+        else {
+            LogQuickSandbox("[WARN] No selector getter for %s; using native mission %d.",
+                g_offsets.versionLabel, (int)liveMissionId);
+        }
+
+        // 4. Pick the mission: /sandbox:<id> wins, then the setup screen
+        //    selection, then the mission native startSandbox() wrote, then the
+        //    default. Write it only when it differs from the native value.
+        short chosenId = 0;
+        const char* chosenSource = "none";
+        bool chosenIsCustom = false;
+
+        if (g_missionIdExplicit) {
+            chosenId = g_targetSandboxId;
+            chosenSource = "command line";
+        }
+        else if (IsValidMissionId(selectorId) &&
+                 (selectorId != 100 || (customMapIsString && g_offsets.initMissionCustom != 0 &&
+                                         g_offsets.missionStruct != 0))) {
+            chosenId = static_cast<short>(selectorId);
+            chosenSource = "setup screen selector";
+            chosenIsCustom = (selectorId == 100);
+        }
+        else if (IsValidMissionId(liveMissionId)) {
+            chosenId = liveMissionId;
+            chosenSource = "native startSandbox";
+        }
+        else {
+            chosenId = g_targetSandboxId;
+            chosenSource = "default";
+        }
+        LogQuickSandbox("[INFO] Chosen mission %d from %s on %s (selector=%d, native=%d, custom=%d).",
+            (int)chosenId, chosenSource, g_offsets.versionLabel,
+            selectorId, (int)liveMissionId, chosenIsCustom ? 1 : 0);
+
+        if (chosenIsCustom) {
+            auto InitCustom = reinterpret_cast<tInitMissionCustom>(g_offsets.initMissionCustom);
+            InitCustom(reinterpret_cast<void*>(g_offsets.missionStruct), customMapName, 0);
+            LogQuickSandbox("[INFO] Applied custom map \"%s\" on %s.",
+                customMapName, g_offsets.versionLabel);
+        }
+        else if (chosenId != liveMissionId) {
             if (g_offsets.initMission != 0 && g_offsets.missionStruct != 0) {
                 auto InitMission = reinterpret_cast<tInitMission>(g_offsets.initMission);
-                InitMission(reinterpret_cast<void*>(g_offsets.missionStruct), g_targetSandboxId, 0);
+                InitMission(reinterpret_cast<void*>(g_offsets.missionStruct), chosenId, 0);
+                LogQuickSandbox("[INFO] initMission(%d) called on %s.",
+                    (int)chosenId, g_offsets.versionLabel);
             }
             else if (g_offsets.missionIdGlobal != 0) {
-                *reinterpret_cast<int*>(g_offsets.missionIdGlobal) = g_targetSandboxId;
+                *reinterpret_cast<int*>(g_offsets.missionIdGlobal) = chosenId;
+                LogQuickSandbox("[INFO] Mission id global set to %d on %s.",
+                    (int)chosenId, g_offsets.versionLabel);
             }
-            LogQuickSandbox("[INFO] Mission id set to %d for the direct start on %s.",
-                (int)g_targetSandboxId, g_offsets.versionLabel);
+            else {
+                LogQuickSandbox("[WARN] No mission writer for id %d on %s.",
+                    (int)chosenId, g_offsets.versionLabel);
+            }
         }
         else {
             LogQuickSandbox("[INFO] Keeping the mission and sandbox settings selected by the game on %s.",
                 g_offsets.versionLabel);
         }
 
-        // 3. Clear the sandbox setup screen mode bit, as the menu does.
+        short missionAfter = 0;
+        __try {
+            if (g_offsets.missionStruct != 0) {
+                missionAfter = *reinterpret_cast<short*>(g_offsets.missionStruct + 4);
+            }
+            else if (g_offsets.missionIdGlobal != 0) {
+                missionAfter = static_cast<short>(*reinterpret_cast<int*>(g_offsets.missionIdGlobal));
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            missionAfter = 0;
+        }
+        LogQuickSandbox("[INFO] Mission after adaptation on %s: id=%d.",
+            g_offsets.versionLabel, (int)missionAfter);
+
+        // 5. Clear the sandbox setup screen mode bit, as the menu does.
         if (g_offsets.modeFlags != 0) {
-            *reinterpret_cast<uint32_t*>(g_offsets.modeFlags) &= ~2u;
+            uint32_t before = *reinterpret_cast<volatile uint32_t*>(g_offsets.modeFlags);
+            uint32_t after = before & ~2u;
+            *reinterpret_cast<volatile uint32_t*>(g_offsets.modeFlags) = after;
+            LogQuickSandbox("[INFO] modeFlags on %s: before=0x%08X after=0x%08X.",
+                g_offsets.versionLabel, (unsigned)before, (unsigned)after);
         }
 
-        // 4. Run the game's own "start mission now" action (action 1) on the
-        //    frontend manager. This is the action that the menu uses to launch
-        //    a selected mission. +0x19 makes the next frontend update run its
-        //    normal clean-up (close the setup screen and reset the screen list).
-        uintptr_t frontendMgr = 0;
-        if (g_offsets.frontendMgr != 0) {
-            frontendMgr = *reinterpret_cast<uintptr_t*>(g_offsets.frontendMgr);
-        }
-
+        // 6. Queue the start the same way the game's own "Start" action
+        //    (action 0x0B) does: set +0x18 (launch mission) and +0x19 (close
+        //    screens and reset the screen list), then return. The frontend
+        //    update runs the clean-up first and the mission start after that.
+        //    Do NOT call the action 1 dispatch here. Calling it inside the
+        //    startSandbox hook starts the mission while the setup screen is
+        //    still open and crashes the text renderer (null font object).
         if (frontendMgr != 0 && g_offsets.actionDispatch != 0) {
             g_hasLaunched = true;
             LogQuickSandbox("[OK] Starting Sandbox %d directly on %s (skipping the setup screen).",
-                (int)g_targetSandboxId, g_offsets.versionLabel);
+                (int)chosenId, g_offsets.versionLabel);
             LogQuickSandbox("[INFO] Frontend manager 0x%08X: +19 before = %u, +18 before = %u.",
                 (unsigned)frontendMgr,
                 (unsigned)*reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x19),
                 (unsigned)*reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x18));
 
-            // Same two bytes that the game's own "Start" button sets.
+            // Same two bytes that the game's own "Start" action sets.
             *reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x18) = 1;
             *reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x19) = 1;
-            auto Dispatch = reinterpret_cast<tActionDispatch>(g_offsets.actionDispatch);
-            Dispatch(frontendMgr);
-            LogQuickSandbox("[INFO] Frontend action 1 dispatch returned on %s.",
+            LogQuickSandbox("[OK] Mission start queued on %s; the frontend update will close screens and start the mission.",
                 g_offsets.versionLabel);
             return;
         }
@@ -531,13 +809,25 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
         FILE* f = fopen(logPath, "w");
         if (f) fclose(f);
 
+        g_gameBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
         LogQuickSandbox("[INIT] /sandbox flag detected (target mission ID: %d).", (int)g_targetSandboxId);
+        LogQuickSandbox("[INIT] Game base 0x%08X, command line: %s",
+            (unsigned)g_gameBase, cmdLine ? cmdLine : "");
 
         // Select the address set of the running build (1.00, 1.01, 1.01.1-b3,
         // 1.01.1-b3_debug or 1.02); unknown builds stay inert.
         if (!DetectGameVersion()) {
             g_sandboxArgPresent = false;
             return TRUE;
+        }
+
+        g_vehHandle = AddVectoredExceptionHandler(1, &VectoredCrashLogger);
+        if (g_vehHandle != nullptr) {
+            LogQuickSandbox("[OK] Crash logger (VEH) installed.");
+        }
+        else {
+            LogQuickSandbox("[WARN] AddVectoredExceptionHandler failed (error %lu).",
+                (unsigned long)GetLastError());
         }
 
         MH_STATUS mhInit = MH_Initialize();
@@ -575,6 +865,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
         }
     }
     else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        if (g_vehHandle != nullptr) {
+            RemoveVectoredExceptionHandler(g_vehHandle);
+            g_vehHandle = nullptr;
+        }
         bool hadHook = g_bootHookInstalled || g_startHookInstalled;
         if (g_bootHookInstalled) {
             MH_DisableHook(reinterpret_cast<LPVOID>(g_offsets.bootStep));
