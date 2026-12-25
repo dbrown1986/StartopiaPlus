@@ -7,19 +7,12 @@
 #include <cstdint>
 #include "MinHook.h"
 
+// __try / __except come from Shared/mingw_compat.h, which CMake force-includes
+// on all targets (same as StartopiaDisplay, StartopiaHUD and StartopiaMusic).
+// Keep the compiler-private GetExceptionCode() stub local to this file.
 #if !defined(_MSC_VER)
-    #undef __try
-    #undef __except
-    #define __try           if (true)
-    #define __except(expr)  else if (false)
-    #ifndef EXCEPTION_EXECUTE_HANDLER
-        #define EXCEPTION_EXECUTE_HANDLER 1
-    #endif
-    // MinGW / llvm-mingw already define GetExceptionCode (via <excpt.h>).
-    // Only add a fallback when the header did not provide it.
-    #ifndef GetExceptionCode
-        #define GetExceptionCode() 0
-    #endif
+    #undef GetExceptionCode
+    #define GetExceptionCode() 0
 #endif
 
 // ==============================================================================
@@ -44,12 +37,19 @@
 //      pre-launch options panel), and that screen is not usable in retail.
 //      So we hook startSandbox and do not run it. Instead we do the same work
 //      as the game's own Start button on that screen: select the mission,
-//      build the frontend screens with menuInit() (the direct-start branch
-//      skips it; without it the mission-start code draws text with a null
-//      font and crashes), clear the sandbox screen mode bit, set the frontend
-//      action bytes +0x18 = 1 ("launch") and +0x19 = 1 ("close screen"), and
-//      call the frontend action dispatcher at once. This jumps straight into
-//      the station.
+//      build the frontend screens (the direct-start branch skips the build;
+//      without it the mission-start code draws text with a null font and
+//      crashes), clear the sandbox screen mode bit, set the frontend action
+//      byte +0x18 = 1 ("launch") and call the frontend action dispatcher at
+//      once. This jumps straight into the station.
+//      We do not call menuInit(): it also opens the main menu screens. A
+//      menu that stays on the frontend stack shows briefly during loading,
+//      and Escape then plays the menu close animation and crashes. Instead
+//      we run only the frontend build step (mode 1). The screen stack stays
+//      empty and the menu is never opened. The menu screens also set the
+//      current-font pointer while they draw. Without the menu it is null, so
+//      the plugin sets it to the default font before the launch action. The
+//      loading screen text draw then has a valid font.
 //   3. The plugin adapts to the current sandbox settings. It reads the mission
 //      the game itself selected (setup screen selector, loaded mission, or
 //      /sandbox:<id>) and keeps it. All other sandbox values (energy, economy,
@@ -72,6 +72,8 @@ struct GameOffsets {
     uint32_t sizeOfImage;
 
     uintptr_t menuInit;       // signature anchor only (not hooked)
+    uintptr_t frontendUpdate; // bool __thiscall (void* fm, char mode); builds
+                              // the frontend screens on state 1 (mode 1 = no menu)
     uintptr_t bootStep;       // boot step called just before the direct-start check
     uintptr_t directFlag;     // byte: 1 = take the native direct-start branch
     uintptr_t directArg;      // byte: helper argument passed to startSandbox
@@ -82,6 +84,8 @@ struct GameOffsets {
     uintptr_t frontendMgr;      // pointer global: frontend manager object
     uintptr_t actionDispatch;   // __fastcall (int fm) ; runs action at fm+0x18
     uintptr_t modeFlags;        // flags int; bit 2 = sandbox setup screen
+    uintptr_t currentFont;      // pointer: font the text renderer uses now
+    uintptr_t defaultFont;      // pointer: default font, set at startup
 
     // Mission selection:
     uintptr_t initMission;       // void __thiscall (void* pStruct, short id, int flag); 0 = none
@@ -105,6 +109,7 @@ static const GameOffsets OFFSETS_RETAIL_1_00 = {
     "Retail 1.00",
     0x3B1043EA, 0x008C3A34,
     0x0057C0E0,     // menuInit       FUN_0057c0e0
+    0x0057C3A0,     // frontendUpdate FUN_0057c3a0
     0x00483EB0,     // bootStep       FUN_00483eb0
     0x0086AE3D,     // directFlag     DAT_0086ae3d
     0x0086AE3C,     // directArg      DAT_0086ae3c
@@ -112,6 +117,8 @@ static const GameOffsets OFFSETS_RETAIL_1_00 = {
     0x007FF4E4,     // frontendMgr    DAT_007ff4e4
     0x0057CF80,     // actionDispatch FUN_0057cf80
     0x0077EA20,     // modeFlags      _DAT_0077ea20
+    0x00AC3EB8,     // currentFont    DAT_00ac3eb8
+    0x00AC3EE8,     // defaultFont    DAT_00ac3ee8
     0x00000000,     // initMission    none (1.00 uses the mission id global)
     0x00000000,     // initMissionCustom none
     0x007FF4EC,     // missionIdGlobal DAT_007ff4ec
@@ -129,6 +136,7 @@ static const GameOffsets OFFSETS_STEAM_1_01 = {
     "1.01 / 1.01b (Retail/Steam/GOG)",
     0x3B727110, 0x008CD000,
     0x00585300,     // menuInit       FUN_00585300
+    0x005855C0,     // frontendUpdate FUN_005855c0
     0x00485D20,     // bootStep       FUN_00485d20
     0x00877925,     // directFlag     DAT_00877925
     0x00877924,     // directArg      DAT_00877924
@@ -136,6 +144,8 @@ static const GameOffsets OFFSETS_STEAM_1_01 = {
     0x0080BFD4,     // frontendMgr    DAT_0080bfd4
     0x005861B0,     // actionDispatch FUN_005861b0
     0x0078AD50,     // modeFlags      _DAT_0078ad50
+    0x00AD13D0,     // currentFont    DAT_00ad13d0
+    0x00AD1400,     // defaultFont    DAT_00ad1400
     0x004BC160,     // initMission    FUN_004bc160
     0x004BC190,     // initMissionCustom FUN_004bc190
     0x00000000,     // missionIdGlobal unused
@@ -153,6 +163,7 @@ static const GameOffsets OFFSETS_1_01_1_B3 = {
     "1.01.1-b3",
     0x60985B0A, 0x00857000,
     0x005B5590,     // menuInit       FUN_005b5590
+    0x005B59A0,     // frontendUpdate FUN_005b59a0
     0x004EA530,     // bootStep       FUN_004ea530
     0x00A9527E,     // directFlag     DAT_00a9527e
     0x00A9526F,     // directArg      DAT_00a9526f
@@ -160,6 +171,8 @@ static const GameOffsets OFFSETS_1_01_1_B3 = {
     0x00A95270,     // frontendMgr    DAT_00a95270
     0x005B63D0,     // actionDispatch FUN_005b63d0
     0x0081487C,     // modeFlags      DAT_0081487c
+    0x008E2944,     // currentFont    DAT_008e2944
+    0x008E291C,     // defaultFont    DAT_008e291c
     0x005EA5E0,     // initMission    FUN_005ea5e0
     0x005EA610,     // initMissionCustom FUN_005ea610
     0x00000000,     // missionIdGlobal unused
@@ -177,6 +190,7 @@ static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
     "1.01.1-b3_debug",
     0x625AC486, 0x00866000,
     0x005B9070,     // menuInit       FUN_005b9070
+    0x005B9490,     // frontendUpdate FUN_005b9490
     0x004ECA00,     // bootStep       FUN_004eca00
     0x00AA27C7,     // directFlag     DAT_00aa27c7
     0x00AA27C6,     // directArg      DAT_00aa27c6
@@ -184,6 +198,8 @@ static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
     0x00AA27C8,     // frontendMgr    DAT_00aa27c8
     0x005B9ED0,     // actionDispatch FUN_005b9ed0
     0x0082188C,     // modeFlags      DAT_0082188c
+    0x008EFE7C,     // currentFont    DAT_008efe7c
+    0x008EFE54,     // defaultFont    DAT_008efe54
     0x005EEE30,     // initMission    FUN_005eee30
     0x005EEE60,     // initMissionCustom FUN_005eee60
     0x00000000,     // missionIdGlobal unused
@@ -201,6 +217,7 @@ static const GameOffsets OFFSETS_1_02_EXP = {
     "1.02 Experimental",
     0x4129209B, 0x0098F000,
     0x005B5E10,     // menuInit       FUN_005b5e10
+    0x005B5F50,     // frontendUpdate FUN_005b5f50
     0x0049E250,     // bootStep       FUN_0049e250
     0x009645A1,     // directFlag     DAT_009645a1
     0x009645A0,     // directArg      DAT_009645a0
@@ -208,6 +225,8 @@ static const GameOffsets OFFSETS_1_02_EXP = {
     0x009643F8,     // frontendMgr    DAT_009643f8
     0x005B7020,     // actionDispatch FUN_005b7020
     0x00906FE8,     // modeFlags      DAT_00906fe8
+    0x00B59E4C,     // currentFont    DAT_00b59e4c
+    0x00B59E30,     // defaultFont    DAT_00b59e30
     0x004D9700,     // initMission    FUN_004d9700
     0x004D9740,     // initMissionCustom FUN_004d9740
     0x00000000,     // missionIdGlobal unused
@@ -238,7 +257,7 @@ static volatile LONG g_vehCount = 0;
 using tBootStep       = void(__fastcall*)(void* ctx);
 using tStartSandbox   = void(__fastcall*)(unsigned char mode, unsigned char arg);
 using tActionDispatch = void(__fastcall*)(uintptr_t frontendMgr);
-using tMenuInit       = void(__thiscall*)(void* frontendMgr);
+using tFrontendUpdate = bool(__thiscall*)(void* frontendMgr, char mode);
 using tInitMission    = void(__thiscall*)(void* pStruct, short missionId, int flag);
 using tInitMissionCustom = void(__thiscall*)(void* pStruct, const char* mapName, int flag);
 using tSelectorGet    = int(__fastcall*)(void* widget);
@@ -749,20 +768,25 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
         LogQuickSandbox("[INFO] Mission after adaptation on %s: id=%d.",
             g_offsets.versionLabel, (int)missionAfter);
 
-        // 4. Build the frontend screens. The native direct-start branch skips
-        //    menuInit (FUN_00585300), so the frontend screens and their fonts
-        //    stay unbuilt. The mission-start code then draws text with a null
-        //    font and crashes. Run menuInit here, as a normal boot does before
-        //    the menu, then set the mission again in case it was reset.
-        if (frontendMgr != 0 && g_offsets.menuInit != 0) {
+        // 4. Build the frontend screens WITHOUT opening the main menu. The
+        //    native direct-start branch skips the frontend build, so the
+        //    screens and their fonts stay unbuilt and the mission-start code
+        //    draws text with a null font and crashes. menuInit would also push
+        //    the main menu screens; those stay on the frontend stack, show
+        //    briefly during loading, and make Escape close the menu and crash.
+        //    So run only the build step of the frontend update (frontend +0x1f
+        //    state 1 -> 2) with mode 1. No screen is pushed.
+        if (frontendMgr != 0 && g_offsets.frontendUpdate != 0) {
             __try {
-                auto MenuInit = reinterpret_cast<tMenuInit>(g_offsets.menuInit);
-                MenuInit(reinterpret_cast<void*>(frontendMgr));
-                LogQuickSandbox("[INFO] menuInit(0x%08X) called on %s.",
-                    (unsigned)frontendMgr, g_offsets.versionLabel);
+                int frontendState = *reinterpret_cast<volatile int*>(frontendMgr + 0x1f);
+                auto Update = reinterpret_cast<tFrontendUpdate>(g_offsets.frontendUpdate);
+                Update(reinterpret_cast<void*>(frontendMgr), 1);
+                LogQuickSandbox("[INFO] Frontend build (screenUpdate mode 1) called on %s (state before=%d, stack index=%d).",
+                    g_offsets.versionLabel, frontendState,
+                    (int)*reinterpret_cast<volatile int*>(frontendMgr + 0x33));
             }
             __except (EXCEPTION_EXECUTE_HANDLER) {
-                LogQuickSandbox("[WARN] Exception 0x%08X in menuInit on %s.",
+                LogQuickSandbox("[WARN] Exception 0x%08X in frontend build on %s.",
                     static_cast<unsigned int>(GetExceptionCode()), g_offsets.versionLabel);
             }
 
@@ -779,6 +803,31 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
             }
         }
 
+        // 4b. Select the default font for the loading screen text. The menu
+        //    screens set the current-font pointer while they draw. Without
+        //    the menu it is still null, and the loading screen text draw
+        //    (screen text with the current font) crashes on a null font.
+        //    1.02 sets it at startup; the other builds need this.
+        if (g_offsets.currentFont != 0 && g_offsets.defaultFont != 0) {
+            __try {
+                uintptr_t* current = reinterpret_cast<uintptr_t*>(g_offsets.currentFont);
+                uintptr_t def = *reinterpret_cast<uintptr_t*>(g_offsets.defaultFont);
+                if (*current == 0 && def != 0) {
+                    *current = def;
+                    LogQuickSandbox("[INFO] Current font was null on %s; set it to the default font 0x%08X.",
+                        g_offsets.versionLabel, (unsigned)def);
+                }
+                else {
+                    LogQuickSandbox("[INFO] Current font on %s: 0x%08X (default 0x%08X).",
+                        g_offsets.versionLabel, (unsigned)*current, (unsigned)def);
+                }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                LogQuickSandbox("[WARN] Exception 0x%08X while setting the current font on %s.",
+                    static_cast<unsigned int>(GetExceptionCode()), g_offsets.versionLabel);
+            }
+        }
+
         // 5. Clear the sandbox setup screen mode bit, as the menu does.
         if (g_offsets.modeFlags != 0) {
             uint32_t before = *reinterpret_cast<volatile uint32_t*>(g_offsets.modeFlags);
@@ -790,12 +839,11 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
 
         // 5. Jump straight into the station: set the frontend action byte at
         //    +0x18 to 1 ("launch the mission now") and call the frontend
-        //    action dispatcher, exactly like the working direct launch.
-        //    Do NOT call the native startSandbox first: it opens the old
-        //    sandbox setup screen state (and the /l LAN-style screen) and
-        //    running the action while that screen is open crashes the text
-        //    renderer. Set only +0x18; +0x19 is the setup screen clean-up and
-        //    is not used because that screen is never opened here.
+        //    action dispatcher. Do NOT call the native startSandbox first: it
+        //    opens the old sandbox setup screen state. Do NOT set +0x19: that
+        //    byte closes the active screen with the menu close animation, and
+        //    no screen is open here. Clear +0x18 after the dispatch so the
+        //    frontend does not run the launch action a second time.
         if (frontendMgr != 0 && g_offsets.actionDispatch != 0) {
             g_hasLaunched = true;
             LogQuickSandbox("[OK] Starting Sandbox %d directly on %s (skipping the setup screen).",
@@ -806,12 +854,9 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
                 (unsigned)*reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x18));
 
             *reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x18) = 1;
-            // The game's own Start action (frontend message 0x0B) also sets
-            // +0x19 = 1. The next frontend update then closes the active
-            // screen before the mission starts.
-            *reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x19) = 1;
             auto Dispatch = reinterpret_cast<tActionDispatch>(g_offsets.actionDispatch);
             Dispatch(frontendMgr);
+            *reinterpret_cast<volatile unsigned char*>(frontendMgr + 0x18) = 0;
             LogQuickSandbox("[INFO] Frontend action 1 dispatch returned on %s.",
                 g_offsets.versionLabel);
             return;
