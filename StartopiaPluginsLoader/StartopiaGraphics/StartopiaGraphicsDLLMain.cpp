@@ -7,7 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cctype>
-#include "../../Shared/MinHook.h"
+#include "MinHook.h"
+#include "LooseImageConverter.h"
 
 // ==============================================================================
 // StartopiaGraphics
@@ -25,14 +26,21 @@
 // original file is opened and the game runs normally. No engine offsets are
 // needed, so the plugin is independent of the game build.
 //
-// This plugin does not convert files. Texture replacements must be .tga.ddt
-// (made with DDSConv), and model replacements must be .ssm. See README.md.
+// Loose images: when the game asks for <name>.tga.ddt and the overlay has no
+// .ddt for it, the plugin looks for <name>.tga, <name>.png or <name>.jpg in
+// the overlay. A loose image is converted to the DDT format the game reads
+// (a DDS file with DXT1 or DXT5 pixels and a full mip chain) and stored under
+// <plugin folder>\StartopiaGraphics\cache\. The engine's own DDT loader then
+// loads that file, so this works on every game version.
+//
+// Models must still be .ssm. See README.md.
 // ==============================================================================
 
 struct GraphicsConfig {
     bool enabled = true;
     bool replaceTextures = true;
     bool replaceModels = true;
+    bool looseImages = true;
     bool enableLog = true;
 };
 
@@ -42,11 +50,14 @@ static char      g_logPath[MAX_PATH * 2]{};
 static char      g_pluginDir[MAX_PATH * 2]{};
 static char      g_gameDir[MAX_PATH * 2]{};
 static char      g_assetsDir[MAX_PATH * 2]{};
-static FILE* g_logFile = nullptr;
+static char      g_cacheDir[MAX_PATH * 2]{};
+static FILE*     g_logFile = nullptr;
 static HMODULE   g_hSelfModule = nullptr;
 
 static bool g_hookInstalled = false;
 static bool g_mhInitializedHere = false;
+static bool g_convertLockReady = false;
+static CRITICAL_SECTION g_convertLock{};
 static thread_local bool t_inHook = false;
 
 typedef HANDLE(WINAPI* tCreateFileA)(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
@@ -112,6 +123,16 @@ static bool FileExists(const char* path)
 {
     DWORD attrs = GetFileAttributesA(path);
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static bool GetFileWriteTime(const char* path, FILETIME* out)
+{
+    WIN32_FIND_DATAA data{};
+    HANDLE hFind = FindFirstFileA(path, &data);
+    if (hFind == INVALID_HANDLE_VALUE) return false;
+    FindClose(hFind);
+    *out = data.ftLastWriteTime;
+    return true;
 }
 
 static void EnsureDirectoryTree(const char* path)
@@ -188,12 +209,8 @@ static bool IsAbsolutePath(const char* path)
     return IsSeparator(path[0]) && IsSeparator(path[1]);
 }
 
-static void BuildDefaultAssetRoot(char* outDir, size_t outDirSize)
+static bool PluginDirIsGraphicsFolder()
 {
-    // Normal case: the DLL is in <Startopia>\plugins. Assets then live in
-    // <Startopia>\plugins\StartopiaGraphics\assets.
-    // If someone loads the DLL from inside StartopiaGraphics, use its assets
-    // folder directly instead of nesting another StartopiaGraphics folder.
     char trimmed[MAX_PATH * 2];
     strcpy(trimmed, g_pluginDir);
     size_t len = strlen(trimmed);
@@ -203,12 +220,40 @@ static void BuildDefaultAssetRoot(char* outDir, size_t outDirSize)
     for (const char* p = trimmed; *p; ++p) {
         if (IsSeparator(*p)) baseName = p + 1;
     }
+    return _stricmp(baseName, "StartopiaGraphics") == 0;
+}
 
-    if (_stricmp(baseName, "StartopiaGraphics") == 0) {
+static void BuildDefaultAssetRoot(char* outDir, size_t outDirSize)
+{
+    // Normal case: the DLL is in <Startopia>\plugins. Assets then live in
+    // <Startopia>\plugins\StartopiaGraphics\assets.
+    // If someone loads the DLL from inside StartopiaGraphics, use its assets
+    // folder directly instead of nesting another StartopiaGraphics folder.
+    if (PluginDirIsGraphicsFolder()) {
+        char trimmed[MAX_PATH * 2];
+        strcpy(trimmed, g_pluginDir);
+        size_t len = strlen(trimmed);
+        while (len > 0 && IsSeparator(trimmed[len - 1])) trimmed[--len] = '\0';
         snprintf(outDir, outDirSize, "%s\\assets\\", trimmed);
     }
     else {
         snprintf(outDir, outDirSize, "%sStartopiaGraphics\\assets\\", g_pluginDir);
+    }
+}
+
+static void BuildDefaultCacheRoot(char* outDir, size_t outDirSize)
+{
+    // Converted textures live next to the assets folder so they stay out of
+    // the installed game Data folder.
+    if (PluginDirIsGraphicsFolder()) {
+        char trimmed[MAX_PATH * 2];
+        strcpy(trimmed, g_pluginDir);
+        size_t len = strlen(trimmed);
+        while (len > 0 && IsSeparator(trimmed[len - 1])) trimmed[--len] = '\0';
+        snprintf(outDir, outDirSize, "%s\\cache\\", trimmed);
+    }
+    else {
+        snprintf(outDir, outDirSize, "%sStartopiaGraphics\\cache\\", g_pluginDir);
     }
 }
 
@@ -227,7 +272,10 @@ static void LoadOrCreateConfig()
                 "Enabled=true\r\n"
                 "ReplaceTextures=true\r\n"
                 "ReplaceModels=true\r\n"
+                "LooseImages=true\r\n"
                 "EnableLog=true\r\n"
+                "; LooseImages=true lets Data\\name.tga, .png or .jpg replace Data\\name.tga.ddt.\r\n"
+                "; Converted textures are cached in <plugin folder>\\StartopiaGraphics\\cache\\.\r\n"
                 "; Optional. Empty = <plugin folder>\\StartopiaGraphics\\assets\\\r\n"
                 "; A relative path is resolved from the plugin folder.\r\n"
                 "AssetRoot=\r\n");
@@ -244,6 +292,9 @@ static void LoadOrCreateConfig()
 
     GetPrivateProfileStringA("Graphics", "ReplaceModels", "true", value, sizeof(value), g_iniPath);
     g_config.replaceModels = ParseIniBool(value, true);
+
+    GetPrivateProfileStringA("Graphics", "LooseImages", "true", value, sizeof(value), g_iniPath);
+    g_config.looseImages = ParseIniBool(value, true);
 
     GetPrivateProfileStringA("Graphics", "EnableLog", "true", value, sizeof(value), g_iniPath);
     g_config.enableLog = ParseIniBool(value, true);
@@ -263,6 +314,10 @@ static void LoadOrCreateConfig()
     }
     NormalizeSlashes(g_assetsDir);
     EnsureTrailingSlash(g_assetsDir, sizeof(g_assetsDir));
+
+    BuildDefaultCacheRoot(g_cacheDir, sizeof(g_cacheDir));
+    NormalizeSlashes(g_cacheDir);
+    EnsureTrailingSlash(g_cacheDir, sizeof(g_cacheDir));
 }
 
 // ------------------------------------------------------------------------------
@@ -302,9 +357,99 @@ static bool HasParentSegment(const char* relativePath)
     return false;
 }
 
-static bool TryMapToOverlay(const char* requestedPath, char* outPath, size_t outPathSize, int* outCategory)
+// Converts a loose image to the cached DDT file. Returns true on success.
+static bool ConvertCachedImage(const char* sourcePath, const char* sourceLabel, const char* cachePath)
+{
+    char dir[MAX_PATH * 2];
+    if (snprintf(dir, sizeof(dir), "%s", cachePath) >= static_cast<int>(sizeof(dir))) return false;
+    StripToDirectory(dir);
+    EnsureDirectoryTree(dir);
+
+    char tempPath[MAX_PATH * 2];
+    if (snprintf(tempPath, sizeof(tempPath), "%s.tmp", cachePath) >= static_cast<int>(sizeof(tempPath))) return false;
+
+    if (g_convertLockReady) EnterCriticalSection(&g_convertLock);
+    LooseImageResult info{};
+    bool ok = ConvertLooseImageToDdt(sourcePath, tempPath, &info);
+    if (ok) {
+        if (!MoveFileExA(tempPath, cachePath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileA(tempPath);
+            ok = false;
+            snprintf(info.message, sizeof(info.message), "the cached file could not be replaced");
+        }
+    }
+    else {
+        DeleteFileA(tempPath);
+    }
+    if (g_convertLockReady) LeaveCriticalSection(&g_convertLock);
+
+    if (ok) {
+        LogGraphics("[CONVERT] %s -> DDT (%dx%d, %s, %d mips) -> %s\n",
+            sourceLabel, info.width, info.height, info.format, info.mips, cachePath);
+    }
+    else {
+        LogGraphics("[WARN] Loose image %s was skipped: %s\n", sourceLabel, info.message);
+    }
+    return ok;
+}
+
+// Looks for a loose image (.tga, .png, .jpg) in the overlay that can stand in
+// for the requested texture. On success outCachePath holds the DDT cache file
+// to open and outSourcePath holds the loose image that feeds it.
+static bool TryLooseImage(const char* relativePath, char* outCachePath, size_t outCachePathSize,
+    char* outSourcePath, size_t outSourcePathSize)
+{
+    if (!g_cacheDir[0] || outSourcePathSize == 0) return false;
+    if (outSourcePath) outSourcePath[0] = '\0';
+
+    size_t len = strlen(relativePath);
+    if (len <= 4 || _stricmp(relativePath + len - 4, ".ddt") != 0) return false;
+
+    // Strip ".ddt" ("Data\\siren.tga.ddt" -> "Data\\siren.tga"), then strip
+    // the image extension so the same picture can be .tga, .png or .jpg.
+    char stem[MAX_PATH * 2]{};
+    snprintf(stem, sizeof(stem), "%.*s", static_cast<int>(len - 4), relativePath);
+    char* lastDot = strrchr(stem, '.');
+    char* lastSlash = strrchr(stem, '\\');
+    if (lastDot && (!lastSlash || lastDot > lastSlash)) *lastDot = '\0';
+    if (!stem[0]) return false;
+
+    static const char* const extensions[] = { ".tga", ".png", ".jpg", ".jpeg" };
+    char sourcePath[MAX_PATH * 2]{};
+    char sourceLabel[MAX_PATH * 2]{};
+    for (const char* ext : extensions) {
+        char relative[MAX_PATH * 2];
+        if (snprintf(relative, sizeof(relative), "%s%s", stem, ext) >= static_cast<int>(sizeof(relative))) continue;
+        if (snprintf(sourcePath, sizeof(sourcePath), "%s%s", g_assetsDir, relative) >= static_cast<int>(sizeof(sourcePath))) continue;
+        if (FileExists(sourcePath)) {
+            snprintf(sourceLabel, sizeof(sourceLabel), "%s", sourcePath);
+            break;
+        }
+    }
+    if (!sourcePath[0]) return false;
+
+    if (snprintf(outCachePath, outCachePathSize, "%s%s", g_cacheDir, relativePath) >= static_cast<int>(outCachePathSize)) return false;
+
+    // Reuse the cached DDT while it is at least as new as the loose image.
+    bool needConvert = true;
+    FILETIME sourceTime{};
+    FILETIME cacheTime{};
+    if (FileExists(outCachePath) && GetFileWriteTime(sourcePath, &sourceTime) && GetFileWriteTime(outCachePath, &cacheTime)) {
+        needConvert = CompareFileTime(&cacheTime, &sourceTime) < 0;
+    }
+    if (needConvert) {
+        if (!ConvertCachedImage(sourcePath, sourceLabel, outCachePath)) return false;
+    }
+
+    if (outSourcePath) snprintf(outSourcePath, outSourcePathSize, "%s", sourcePath);
+    return true;
+}
+
+static bool TryMapToOverlay(const char* requestedPath, char* outPath, size_t outPathSize, int* outCategory,
+    char* outLooseSource, size_t outLooseSourceSize)
 {
     if (outCategory) *outCategory = 0;
+    if (outLooseSource && outLooseSourceSize > 0) outLooseSource[0] = '\0';
     if (!requestedPath || !requestedPath[0] || !g_assetsDir[0]) return false;
 
     // Turn the requested name into a full path. Relative names are resolved
@@ -361,10 +506,20 @@ static bool TryMapToOverlay(const char* requestedPath, char* outPath, size_t out
     if (category == 2 && !g_config.replaceModels) return false;
 
     if (snprintf(outPath, outPathSize, "%s%s", g_assetsDir, relativePath) >= static_cast<int>(outPathSize)) return false;
-    if (!FileExists(outPath)) return false;
+    if (FileExists(outPath)) {
+        if (outCategory) *outCategory = category;
+        return true;
+    }
 
-    if (outCategory) *outCategory = category;
-    return true;
+    // No packed .ddt in the overlay. For a texture request (for example
+    // Data\siren.tga.ddt), accept a loose .tga, .png or .jpg with the same
+    // name and turn it into a DDT texture in the cache folder.
+    if (category == 1 && g_config.looseImages &&
+        TryLooseImage(relativePath, outPath, outPathSize, outLooseSource, outLooseSourceSize)) {
+        if (outCategory) *outCategory = 1;
+        return true;
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------------------
@@ -383,19 +538,27 @@ static HANDLE WINAPI hkCreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWO
     }
 
     char overlayPath[MAX_PATH * 2]{};
+    char looseSource[MAX_PATH * 2]{};
     int category = 0;
-    if (!TryMapToOverlay(lpFileName, overlayPath, sizeof(overlayPath), &category)) {
+    t_inHook = true;
+    if (!TryMapToOverlay(lpFileName, overlayPath, sizeof(overlayPath), &category, looseSource, sizeof(looseSource))) {
+        t_inHook = false;
         return g_createFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
             dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
     }
 
-    t_inHook = true;
     HANDLE hFile = g_createFileA(overlayPath, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
         dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+    t_inHook = false;
     if (hFile != INVALID_HANDLE_VALUE) {
-        t_inHook = false;
-        LogGraphics("[LOAD] %s %s -> %s\n",
-            category == 2 ? "model" : "texture", lpFileName, overlayPath);
+        if (looseSource[0]) {
+            LogGraphics("[LOAD] texture %s -> %s (from loose image %s)\n",
+                lpFileName, overlayPath, looseSource);
+        }
+        else {
+            LogGraphics("[LOAD] %s %s -> %s\n",
+                category == 2 ? "model" : "texture", lpFileName, overlayPath);
+        }
         return hFile;
     }
 
@@ -403,7 +566,6 @@ static HANDLE WINAPI hkCreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWO
     // program holds it open with an incompatible share mode). Keep the game
     // running with the original asset.
     DWORD savedError = GetLastError();
-    t_inHook = false;
     LogGraphics("[WARN] Could not open overlay asset (error %lu): %s\n", savedError, overlayPath);
     SetLastError(savedError);
     return g_createFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
@@ -431,11 +593,17 @@ static void InstallOverlayHook()
     if (!g_config.enabled) return;
 
     EnsureDirectoryTree(g_assetsDir);
+    if (g_config.looseImages) EnsureDirectoryTree(g_cacheDir);
+    if (!g_convertLockReady) {
+        InitializeCriticalSection(&g_convertLock);
+        g_convertLockReady = true;
+    }
     LogGraphics("[INIT] StartopiaGraphics overlay starting.\n");
     LogGraphics("[INIT] game=%s\n", g_gameDir);
     LogGraphics("[INIT] assets=%s\n", g_assetsDir);
-    LogGraphics("[INIT] textures=%d models=%d\n",
-        g_config.replaceTextures ? 1 : 0, g_config.replaceModels ? 1 : 0);
+    LogGraphics("[INIT] cache=%s\n", g_cacheDir);
+    LogGraphics("[INIT] textures=%d models=%d looseImages=%d\n",
+        g_config.replaceTextures ? 1 : 0, g_config.replaceModels ? 1 : 0, g_config.looseImages ? 1 : 0);
 
     HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
     LPVOID createFileAddress = kernel32
@@ -484,6 +652,10 @@ static void RemoveOverlayHook()
     if (g_mhInitializedHere) {
         MH_Uninitialize();
         g_mhInitializedHere = false;
+    }
+    if (g_convertLockReady) {
+        DeleteCriticalSection(&g_convertLock);
+        g_convertLockReady = false;
     }
     if (g_logFile) {
         fclose(g_logFile);

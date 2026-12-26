@@ -5,7 +5,7 @@
 #include <commctrl.h>
 #include <d3d11.h>
 #include <dxgi.h>
-#include <Psapi.h>
+#include <psapi.h>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdlib>
@@ -21,16 +21,6 @@
 #include "../../Shared/imgui.h"
 #include "../../Shared/imgui_impl_win32.h"
 #include "../../Shared/imgui_impl_dx11.h"
-
-#if !defined(_MSC_VER)
-    #undef __try
-    #undef __except
-    #define __try           if (true)
-    #define __except(expr)  else if (false)
-    #ifndef EXCEPTION_EXECUTE_HANDLER
-        #define EXCEPTION_EXECUTE_HANDLER 1
-    #endif
-#endif
 
 #if defined(_MSC_VER)
 #pragma comment(lib, "comctl32.lib")
@@ -1730,11 +1720,11 @@ void RefreshLiveEntityCounts(void* pPlayer)
         g_lastCensusPlayerHandle = myHandleNow;
     }
 
-    // Engine says there are Peeps/residents, but the live scan sees none: the
-    // load is not finished. Retry on the fast queue timer until it settles.
-    const bool inconsistent =
-        (enginePeepTotal > 0 && (totRes + totVis) == 0) ||
-        (ownedSum > 0 && totRes == 0);
+    // Engine says there are Peeps, but the live scan sees none: the load is not
+    // finished. Retry on the fast queue timer until it settles. Do NOT use the
+    // engine owned count here: it counts owned Visitors too, so a station with
+    // Visitors but no hired Residents would never look settled.
+    const bool inconsistent = (enginePeepTotal > 0 && (totRes + totVis) == 0);
     if (inconsistent) {
         g_censusSuspectUntilMs = now + 5000;
         g_censusHavePrevSnapshot = false;
@@ -1756,12 +1746,11 @@ void RefreshLiveEntityCounts(void* pPlayer)
         g_censusStableSinceMs = now;
     }
 
-    // Auto-maintain only trusts a snapshot that stayed exactly the same for a
-    // full census period, with no load transition open. A snapshot taken while
-    // a save is still loading can never satisfy this.
-    g_censusTrustworthy = !inconsistent && sameAsPrev &&
-        (DWORD)(now - g_censusStableSinceMs) >= CENSUS_REFRESH_MS &&
-        (LONG)(now - g_censusSuspectUntilMs) >= 0;
+    // Auto-maintain trusts the census when the load transition window is over
+    // and the scan agrees with the engine. Do NOT require the whole snapshot to
+    // be frozen: Visitors come and go every tick, so an identical-snapshot rule
+    // would keep auto-maintain off on every live station.
+    g_censusTrustworthy = !inconsistent && (LONG)(now - g_censusSuspectUntilMs) >= 0;
 
     memcpy(g_prevCensusResidentCounts, resCounts, sizeof(resCounts));
     memcpy(g_prevCensusVisitorCounts, visCounts, sizeof(visCounts));
@@ -1862,24 +1851,13 @@ void EvaluateAutoMaintainRules(void* pPlayer)
         const auto& rule = g_peepMaintainRules[id];
         if (!rule.enabled || rule.targetCount <= 0) continue;
 
-        // Use the larger of the entity scan and the engine owned count, so a
-        // stale scan can never make the mod spawn without end.
+        // Count hired Residents from the live scan only. The engine owned count
+        // also counts owned Visitors, so it is not a Resident count; it is logged
+        // for diagnostics. The census trust gate already holds auto-maintain
+        // back during a load or map change.
         int scanCount = g_livePeepResidentCounts[id];
         int ownedCount = g_livePeepOwnedCounts[id];
-        int currentCount = ownedCount > scanCount ? ownedCount : scanCount;
-
-        // Engine owned count and live scan disagree (load still in progress).
-        // Skip this species rather than spawn replacements for loaded staff.
-        if (ownedCount > 0 && scanCount == 0) {
-            static DWORD s_lastMismatchLogMs[24]{};
-            DWORD now = GetTickCount();
-            if ((DWORD)(now - s_lastMismatchLogMs[id]) >= 5000) {
-                s_lastMismatchLogMs[id] = now;
-                LogMsg("[AUTO-PEEP] ID %d skipped: scan=%d residents but engine owned count=%d. Counts still settling.\n",
-                    id, scanCount, ownedCount);
-            }
-            continue;
-        }
+        int currentCount = scanCount;
 
         if (currentCount >= rule.targetCount) {
             g_peepSpawnBaselineValid[id] = false;
