@@ -265,6 +265,7 @@ target_link_libraries(StartopiaDisplay PRIVATE minhook dwmapi psapi)
 
 add_startopia_plugin(StartopiaGraphics STARTOPIAGRAPHICS_EXPORTS
     StartopiaPluginsLoader/StartopiaGraphics/StartopiaGraphicsDLLMain.cpp
+    StartopiaPluginsLoader/StartopiaGraphics/LooseImageConverter.cpp
 )
 target_link_libraries(StartopiaGraphics PRIVATE minhook)
 
