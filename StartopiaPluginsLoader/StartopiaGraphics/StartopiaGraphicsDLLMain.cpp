@@ -416,17 +416,34 @@ static bool TryLooseImage(const char* relativePath, char* outCachePath, size_t o
 
     static const char* const extensions[] = { ".tga", ".png", ".jpg", ".jpeg" };
     char sourcePath[MAX_PATH * 2]{};
-    char sourceLabel[MAX_PATH * 2]{};
+    bool found = false;
     for (const char* ext : extensions) {
         char relative[MAX_PATH * 2];
         if (snprintf(relative, sizeof(relative), "%s%s", stem, ext) >= static_cast<int>(sizeof(relative))) continue;
         if (snprintf(sourcePath, sizeof(sourcePath), "%s%s", g_assetsDir, relative) >= static_cast<int>(sizeof(sourcePath))) continue;
         if (FileExists(sourcePath)) {
-            snprintf(sourceLabel, sizeof(sourceLabel), "%s", sourcePath);
+            found = true;
             break;
         }
     }
-    if (!sourcePath[0]) return false;
+    // No loose image with this name: this is the normal case for most textures,
+    // so do not log anything and let the game open its own file.
+    if (!found) return false;
+
+    // A ready DDT that sits in the assets folder is used as it is. The loose
+    // image is not converted and no cache file is written, because the user
+    // already placed the final texture next to it.
+    static const char* const ddtSuffixes[] = { ".tga.ddt", ".ddt" };
+    for (const char* suffix : ddtSuffixes) {
+        char ddtRelative[MAX_PATH * 2];
+        char ddtPath[MAX_PATH * 2];
+        if (snprintf(ddtRelative, sizeof(ddtRelative), "%s%s", stem, suffix) >= static_cast<int>(sizeof(ddtRelative))) continue;
+        if (snprintf(ddtPath, sizeof(ddtPath), "%s%s", g_assetsDir, ddtRelative) >= static_cast<int>(sizeof(ddtPath))) continue;
+        if (!FileExists(ddtPath)) continue;
+        if (snprintf(outCachePath, outCachePathSize, "%s", ddtPath) >= static_cast<int>(outCachePathSize)) return false;
+        LogGraphics("[KEEP] %s uses the packed DDT %s (not converted)\n", relativePath, ddtPath);
+        return true;
+    }
 
     if (snprintf(outCachePath, outCachePathSize, "%s%s", g_cacheDir, relativePath) >= static_cast<int>(outCachePathSize)) return false;
 
@@ -438,19 +455,20 @@ static bool TryLooseImage(const char* relativePath, char* outCachePath, size_t o
         needConvert = CompareFileTime(&cacheTime, &sourceTime) < 0;
     }
     if (needConvert) {
-        if (!ConvertCachedImage(sourcePath, sourceLabel, outCachePath)) return false;
+        char label[MAX_PATH * 2];
+        snprintf(label, sizeof(label), "%s (for %s)", sourcePath, relativePath);
+        if (!ConvertCachedImage(sourcePath, label, outCachePath)) return false;
     }
 
     if (outSourcePath) snprintf(outSourcePath, outSourcePathSize, "%s", sourcePath);
     return true;
 }
 
-static bool TryMapToOverlay(const char* requestedPath, char* outPath, size_t outPathSize, int* outCategory,
-    char* outLooseSource, size_t outLooseSourceSize)
+// Builds the name the game asked for, relative to the game folder, for example
+// "Data\\flooring\\deck09.tga.ddt". Only names inside the game folder pass.
+static bool GetRelativeRequestPath(const char* requestedPath, char* out, size_t outSize)
 {
-    if (outCategory) *outCategory = 0;
-    if (outLooseSource && outLooseSourceSize > 0) outLooseSource[0] = '\0';
-    if (!requestedPath || !requestedPath[0] || !g_assetsDir[0]) return false;
+    if (!requestedPath || !requestedPath[0] || !g_gameDir[0]) return false;
 
     // Turn the requested name into a full path. Relative names are resolved
     // from the game folder, because that is where the game's file system uses
@@ -480,25 +498,136 @@ static bool TryMapToOverlay(const char* requestedPath, char* outPath, size_t out
 
     // Prefer the path relative to the game folder. This keeps the whole
     // Data\... tree (including Interface and blueprint folders) mirrored.
-    char relativePath[MAX_PATH * 2]{};
     size_t gameDirLen = strlen(g_gameDir);
     if (gameDirLen > 0 && _strnicmp(fullPath, g_gameDir, gameDirLen) == 0 && fullPath[gameDirLen]) {
-        snprintf(relativePath, sizeof(relativePath), "%s", fullPath + gameDirLen);
+        snprintf(out, outSize, "%s", fullPath + gameDirLen);
     }
     else {
         // Fallback for unusual working folders: keep the path starting at the
         // game's data folder.
         static const char* const markers[] = { "\\data\\", "\\interface\\", "\\blueprint\\" };
+        bool matched = false;
         for (const char* marker : markers) {
             const char* found = FindNoCase(fullPath, marker);
             if (found) {
-                snprintf(relativePath, sizeof(relativePath), "%s", found + 1);
+                snprintf(out, outSize, "%s", found + 1);
+                matched = true;
                 break;
             }
         }
+        if (!matched) return false;
     }
-    if (!relativePath[0]) return false;
-    if (HasParentSegment(relativePath) || relativePath[0] == '\\' || strchr(relativePath, ':')) return false;
+    return out[0] != '\0' && !HasParentSegment(out) && out[0] != '\\' && !strchr(out, ':');
+}
+
+static bool IsLooseImageName(const char* name);
+
+// Cuts "Data\\flooring\\deck09.tga.ddt" down to the file name without its
+// extensions: "deck09".
+static void LooseImageStem(const char* name, char* out, size_t outSize)
+{
+    size_t len = strlen(name);
+    if (len > 4 && _stricmp(name + len - 4, ".ddt") == 0) len -= 4;
+    snprintf(out, outSize, "%.*s", static_cast<int>(len), name);
+
+    char* dot = strrchr(out, '.');
+    char* slash = strrchr(out, '\\');
+    if (dot && (!slash || dot > slash)) *dot = '\0';
+    slash = strrchr(out, '\\');
+    if (slash) memmove(out, slash + 1, strlen(slash + 1) + 1);
+}
+
+// Finds a loose image with this file name anywhere in the overlay. It is used
+// only to tell the user where a wrongly placed picture is; it never replaces it.
+static void FindLooseImageByName(const char* dir, const char* relative, int depth,
+    const char* stem, char* out, size_t outSize)
+{
+    if (out[0] || depth > 6) return;
+
+    char pattern[MAX_PATH * 2];
+    if (snprintf(pattern, sizeof(pattern), "%s*", dir) >= static_cast<int>(sizeof(pattern))) return;
+
+    WIN32_FIND_DATAA data{};
+    HANDLE hFind = FindFirstFileA(pattern, &data);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if (strcmp(data.cFileName, ".") == 0 || strcmp(data.cFileName, "..") == 0) continue;
+
+        char childDir[MAX_PATH * 2];
+        char childRel[MAX_PATH * 2];
+        if (snprintf(childDir, sizeof(childDir), "%s%s", dir, data.cFileName) >= static_cast<int>(sizeof(childDir))) continue;
+        if (snprintf(childRel, sizeof(childRel), "%s%s", relative, data.cFileName) >= static_cast<int>(sizeof(childRel))) continue;
+
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            char childDirSlash[MAX_PATH * 2];
+            char childRelSlash[MAX_PATH * 2];
+            if (snprintf(childDirSlash, sizeof(childDirSlash), "%s\\", childDir) >= static_cast<int>(sizeof(childDirSlash))) continue;
+            if (snprintf(childRelSlash, sizeof(childRelSlash), "%s\\", childRel) >= static_cast<int>(sizeof(childRelSlash))) continue;
+            FindLooseImageByName(childDirSlash, childRelSlash, depth + 1, stem, out, outSize);
+            if (out[0]) break;
+        }
+        else if (IsLooseImageName(data.cFileName)) {
+            char nameStem[MAX_PATH * 2];
+            LooseImageStem(data.cFileName, nameStem, sizeof(nameStem));
+            if (_stricmp(nameStem, stem) == 0) {
+                snprintf(out, outSize, "%s", childRel);
+                break;
+            }
+        }
+    } while (FindNextFileA(hFind, &data));
+    FindClose(hFind);
+}
+
+// Logs the texture names the game asks for that have no replacement, and says
+// where a picture with the same name sits in the overlay.
+static void LogMissingOverlay(const char* requestedPath)
+{
+    static int logged = 0;
+    static int hinted = 0;
+    if (logged >= 120) return;
+
+    char relativePath[MAX_PATH * 2]{};
+    if (!GetRelativeRequestPath(requestedPath, relativePath, sizeof(relativePath))) return;
+    if (ClassifyAsset(relativePath) != 1) return;
+
+    ++logged;
+    LogGraphics("[MISS] the game asks for %s and there is no replacement for it\n", relativePath);
+    if (hinted >= 20 || !g_assetsDir[0]) return;
+
+    char stem[MAX_PATH * 2]{};
+    LooseImageStem(relativePath, stem, sizeof(stem));
+    if (!stem[0]) return;
+
+    char found[MAX_PATH * 2]{};
+    FindLooseImageByName(g_assetsDir, "", 0, stem, found, sizeof(found));
+    if (!found[0]) return;
+
+    const char* fileName = strrchr(found, '\\');
+    fileName = fileName ? fileName + 1 : found;
+    char folder[MAX_PATH * 2]{};
+    snprintf(folder, sizeof(folder), "%s", relativePath);
+    char* slash = strrchr(folder, '\\');
+    if (slash) *slash = '\0';
+    else folder[0] = '\0';
+
+    char target[MAX_PATH * 2]{};
+    if (snprintf(target, sizeof(target), "%s%s%s%s", g_assetsDir, folder, folder[0] ? "\\" : "", fileName) >=
+        static_cast<int>(sizeof(target))) return;
+    if (_stricmp(found, target) == 0) return;
+
+    ++hinted;
+    LogGraphics("[HINT] a picture with the same name is at %s. Move or copy it to %s\n", found, target);
+}
+
+static bool TryMapToOverlay(const char* requestedPath, char* outPath, size_t outPathSize, int* outCategory,
+    char* outLooseSource, size_t outLooseSourceSize)
+{
+    if (outCategory) *outCategory = 0;
+    if (outLooseSource && outLooseSourceSize > 0) outLooseSource[0] = '\0';
+    if (!requestedPath || !requestedPath[0] || !g_assetsDir[0]) return false;
+
+    char relativePath[MAX_PATH * 2]{};
+    if (!GetRelativeRequestPath(requestedPath, relativePath, sizeof(relativePath))) return false;
 
     int category = ClassifyAsset(relativePath);
     if (category == 0) return false;
@@ -542,6 +671,7 @@ static HANDLE WINAPI hkCreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWO
     int category = 0;
     t_inHook = true;
     if (!TryMapToOverlay(lpFileName, overlayPath, sizeof(overlayPath), &category, looseSource, sizeof(looseSource))) {
+        LogMissingOverlay(lpFileName);
         t_inHook = false;
         return g_createFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
             dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
@@ -576,6 +706,51 @@ static HANDLE WINAPI hkCreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWO
 // Setup and teardown
 // ------------------------------------------------------------------------------
 
+static bool IsLooseImageName(const char* name)
+{
+    const char* dot = strrchr(name, '.');
+    if (!dot) return false;
+    return _stricmp(dot, ".tga") == 0 || _stricmp(dot, ".png") == 0 ||
+           _stricmp(dot, ".jpg") == 0 || _stricmp(dot, ".jpeg") == 0;
+}
+
+// Lists the loose images under the assets folder at startup. This makes a
+// misplaced or wrongly named picture easy to see in the log, because a picture
+// that is not in this list is not found by the game.
+static void LogLooseImages(const char* dir, const char* relative, int depth, int* count)
+{
+    if (depth > 6 || *count >= 200) return;
+
+    char pattern[MAX_PATH * 2];
+    if (snprintf(pattern, sizeof(pattern), "%s*", dir) >= static_cast<int>(sizeof(pattern))) return;
+
+    WIN32_FIND_DATAA data{};
+    HANDLE hFind = FindFirstFileA(pattern, &data);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if (strcmp(data.cFileName, ".") == 0 || strcmp(data.cFileName, "..") == 0) continue;
+        if (*count >= 200) break;
+
+        char childDir[MAX_PATH * 2];
+        char childRel[MAX_PATH * 2];
+        if (snprintf(childDir, sizeof(childDir), "%s%s", dir, data.cFileName) >= static_cast<int>(sizeof(childDir))) continue;
+        if (snprintf(childRel, sizeof(childRel), "%s%s", relative, data.cFileName) >= static_cast<int>(sizeof(childRel))) continue;
+
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            char childDirSlash[MAX_PATH * 2];
+            char childRelSlash[MAX_PATH * 2];
+            if (snprintf(childDirSlash, sizeof(childDirSlash), "%s\\", childDir) >= static_cast<int>(sizeof(childDirSlash))) continue;
+            if (snprintf(childRelSlash, sizeof(childRelSlash), "%s\\", childRel) >= static_cast<int>(sizeof(childRelSlash))) continue;
+            LogLooseImages(childDirSlash, childRelSlash, depth + 1, count);
+        }
+        else if (IsLooseImageName(data.cFileName)) {
+            LogGraphics("[IMAGE] %s\n", childRel);
+            ++*count;
+        }
+    } while (FindNextFileA(hFind, &data));
+    FindClose(hFind);
+}
+
 static void InstallOverlayHook()
 {
     GetModuleFileNameA(nullptr, g_gameDir, MAX_PATH * 2);
@@ -604,6 +779,12 @@ static void InstallOverlayHook()
     LogGraphics("[INIT] cache=%s\n", g_cacheDir);
     LogGraphics("[INIT] textures=%d models=%d looseImages=%d\n",
         g_config.replaceTextures ? 1 : 0, g_config.replaceModels ? 1 : 0, g_config.looseImages ? 1 : 0);
+    if (g_config.looseImages) {
+        int imageCount = 0;
+        LogGraphics("[INIT] loose images under assets (%s):\n", g_assetsDir);
+        LogLooseImages(g_assetsDir, "", 0, &imageCount);
+        LogGraphics("[INIT] loose image count=%d\n", imageCount);
+    }
 
     HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
     LPVOID createFileAddress = kernel32

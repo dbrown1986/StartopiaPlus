@@ -266,6 +266,9 @@ target_link_libraries(StartopiaDisplay PRIVATE minhook dwmapi psapi)
 add_startopia_plugin(StartopiaGraphics STARTOPIAGRAPHICS_EXPORTS
     StartopiaPluginsLoader/StartopiaGraphics/StartopiaGraphicsDLLMain.cpp
     StartopiaPluginsLoader/StartopiaGraphics/LooseImageConverter.cpp
+    StartopiaPluginsLoader/StartopiaGraphics/LooseImageConverter.h
+    StartopiaPluginsLoader/StartopiaGraphics/stb_image.h
+    StartopiaPluginsLoader/StartopiaGraphics/stb_dxt.h
 )
 target_link_libraries(StartopiaGraphics PRIVATE minhook)
 
@@ -332,6 +335,64 @@ else()
         $<$<CONFIG:Release>:-ffunction-sections>
     )
     target_link_options(WAVtoTFA PRIVATE
+        $<$<CONFIG:Release>:-static-libgcc -static-libstdc++>
+    )
+endif()
+
+# ==============================================================================
+# Utilities: DDSConv (Output to <build>/<Config>/tools/)
+# ==============================================================================
+
+set(DDSCONV_SOURCES
+    DDSConv/DDSConvCore.cpp
+    DDSConv/DDSConvCore.h
+    DDSConv/DDSConvGui.cpp
+    DDSConv/stb_image.h
+    DDSConv/stb_image_write.h
+    DDSConv/stb_dxt.h
+)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/DDSConv.rc")
+    if(MINGW)
+        set(DDSCONV_RES_OBJ "${CMAKE_CURRENT_BINARY_DIR}/DDSConv.rc.obj")
+        add_custom_command(
+            OUTPUT "${DDSCONV_RES_OBJ}"
+            COMMAND "${CMAKE_RC_COMPILER}" -O coff
+                --include-dir="${CMAKE_CURRENT_SOURCE_DIR}/DDSConv"
+                -i "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/DDSConv.rc"
+                -o "${DDSCONV_RES_OBJ}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/DDSConv.rc"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/app.ico"
+        )
+        list(APPEND DDSCONV_SOURCES "${DDSCONV_RES_OBJ}")
+    else()
+        list(APPEND DDSCONV_SOURCES DDSConv/DDSConv.rc)
+    endif()
+endif()
+
+add_executable(DDSConv WIN32 ${DDSCONV_SOURCES})
+configure_startopia_target(DDSConv)
+target_include_directories(DDSConv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv")
+target_link_libraries(DDSConv PRIVATE comdlg32 shell32 ole32 comctl32 gdi32 user32)
+
+set_target_properties(DDSConv PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/tools"
+    WIN32_EXECUTABLE TRUE
+)
+
+if(MSVC)
+    target_compile_options(DDSConv PRIVATE
+        $<$<CONFIG:Release>:/Gy /Oi>
+    )
+    target_link_options(DDSConv PRIVATE
+        $<$<CONFIG:Release>:/VERSION:1.2>
+    )
+else()
+    target_compile_options(DDSConv PRIVATE
+        $<$<CONFIG:Release>:-ffunction-sections>
+    )
+    target_link_options(DDSConv PRIVATE
+        -mwindows
         $<$<CONFIG:Release>:-static-libgcc -static-libstdc++>
     )
 endif()
