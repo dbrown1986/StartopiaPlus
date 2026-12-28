@@ -22,7 +22,7 @@ The **Startopia+** suite modernizes Startopia's 2001 engine without breaking sto
 
 1. **Core Executable Patcher & Loader (`StartopiaPlusPatcher`, `StartopiaPluginsLoader`):** Extends `startopia.exe` to unlock custom campaigns and boots a deterministic 32-bit `.dll` / `.asi` plugin loader at startup.
 2. **Modular Engine Plugins (`plugins\`):** Drop-in 32-bit plugins that hook specific engine subsystems (Cheeseburger Menu trainer, high-fidelity audio streaming, windowed/borderless display fixes, quick sandbox launching, and HUD/graphics enhancements).
-3. **Standalone Modding Utilities (`tools\WAVtoTFA.exe`):** Offline Win32 GUI tooling to convert between standard `.WAV` audio and Startopia's proprietary `.TFA` format, unlike older TFA tools, it can convert both ways, and produces smaller TFA files than the games own /tfa argument.
+3. **Standalone Modding Utilities (`tools\WAVtoTFA.exe`, `tools\DDSConv.exe`):** Offline Win32 GUI tooling. `WAVtoTFA` converts between standard `.WAV` audio and Startopia's proprietary `.TFA` format; unlike older TFA tools, it can convert both ways and produces smaller TFA files than the game's own /tfa argument. `DDSConv` converts TGA, PNG, JPG/JPEG and BMP images to Startopia `.ddt` textures and converts `.ddt` textures back to images.
 
 ---
 
@@ -37,7 +37,7 @@ The **Startopia+** suite modernizes Startopia's 2001 engine without breaking sto
 | Startopia Display Plugin (`StartopiaDisplay`) | ✅ |
 | Quick Sandbox Plugin (`QuickSandbox`) | ✅ |
 | `WAVtoTFA` Converter | ✅ |
-| Blender `SSM` Loader | ✅ |
+| `DDSConv` Texture Converter | ✅ |
 | Startopia HUD Plugin (`StartopiaHUD`) | ✅ |
 | Graphics Overhaul (`StartopiaGraphics`) | ✅ |
 
@@ -69,13 +69,13 @@ A self-contained, single-executable Win32 GUI utility (statically linked for zer
 * **Dual Encoding Modes:** Supports both **Music** (`22,050 Hz`, `16-bit`, `Stereo`) and **SFX / Dialogue** (`22,050 Hz`, `16-bit`, `Mono`).
 * **Pre-Conversion Audio Scanner:** Validates channel count, sample rate (`22.05 kHz`), and bit depth (`16-bit PCM`) prior to encoding or decoding, aborting with clear property diagnostics if an input file does not match the selected target format.
 
-### 4. Blender `SSM` Loader (StartopiaSSM)
-A Blender add-on that opens, shows, edits and saves Startopia `.SSM` models.
-It also shows the `.tga.ddt` textures when they sit next to the `.ssm` file.
-
-<p align="center">
-<img width="1920" height="1032" alt="blender_oAnbDOwNVF" src="https://github.com/user-attachments/assets/c5c9a847-60d4-4431-be6e-42d24002e44c" />
-</p>
+### 4. DDSConv (`tools\DDSConv.exe`)
+A self-contained Win32 GUI texture converter (statically linked, 32-bit x86) for Startopia's `.ddt` (DDS) textures:
+* **Bi-Directional Conversion:** Converts TGA, PNG, JPG/JPEG and BMP images to Startopia DDT textures, and converts DDT textures back to TGA, PNG, BMP or JPEG. `Auto` mode sends images to DDT and DDT files to TGA.
+* **DXT Output:** Writes DXT1 for opaque images and DXT5 when transparency is present, with a full mip chain and the same DDS header layout as the game's own DDT files. It reads DXT1, DXT3 and DXT5 DDS/DDT files, including files with a DX10 header or uncompressed pixels (8-bit palettized or luminance up to 32-bit RGB/RGBA).
+* **Automatic Repair:** Instead of rejecting an image that breaks the DXT or Startopia rules, DDSConv resizes non-power-of-two images to the nearest power of two, reduces images above 4096 pixels to 4096, rounds images below 4x4 up to 4x4, converts 16-bit pixels to 8-bit, re-encodes non-DXT1/5 DDS pixels and rebuilds missing mip levels. If an editor exported an empty or solid alpha channel, or a solid color with the real texture in alpha, it drops the empty alpha and rebuilds the color from alpha so the image is not a solid color. Every change is listed in the conversion log and the completion summary.
+* **Image Preview:** Click **Preview** to open a resizable preview window for the selected image or DDT texture. The preview decodes DDT/DDS pixels, fits the image to the window, shows transparency on a checkerboard, and uses the same alpha and solid-color repair as conversion.
+* **Batch Mode:** Select multiple files or a folder, choose an output folder and format, and convert them in one pass. Files and folders can also be dropped onto the window.
 
 ---
 
@@ -107,11 +107,13 @@ A standalone display and window-management plugin extracted from the core menu m
 * **Windowed & Borderless Mode Enforcement:** Intercepts `CreateWindowExA`, `SetWindowLongA`, and `DirectDrawCreateEx` to force clean windowed or borderless `WS_POPUP` execution without exclusive fullscreen mode-switching crashes.
 * **Resolution Injection & Flip Emulation:** Injects custom `/r<W>x<H>x16` parameters, suppresses OS cursor conflicts, and emulates DirectDraw 7 `Flip` calls via windowed `Blt` operations (configured via `StartopiaDisplay.ini`).
 
-### 8. `[*]` QuickSandbox (`QuickSandbox.dll`) — *Currently Bugged*
+### 8. `[*]` QuickSandbox (`QuickSandbox.dll`)
 A fast-boot plugin designed to bypass frontend menus and drop directly into a Sandbox session:
 * **Command-Line Trigger:** Checks for `/sandbox` or `/sandbox:<id>` (defaulting to map `98`, or custom sector counts `90`–`93`) at launch; remains completely dormant during normal launches.
-* **Automated Profile & Menu Bypass:** Scans `Profiles\*` to bind the first available player profile (`DAT_009be2c0`) and hooks frontend initialization (`FUN_00585300`) right after `apology.tga` clears to transition straight into the station.
-* **Current Status (`[*]`):** Working.
+* **Direct Launch:** The `startSandbox` hook does not run the native setup screen. It does the game's own Start action work right away: selects the mission, builds the frontend screens with the frontend build step only (it never calls `menuInit`, which would open the main menu and make Escape close the menu and crash), sets the current font to the default font (the loading screen text needs it when the menu is skipped), clears the sandbox screen mode bit, sets the frontend action byte `+0x18` = 1, and calls the frontend action dispatcher. This jumps straight into the station. It keeps the native direct-start flag set so the game's loading screen path runs; the game clears that flag itself when loading ends.
+* **Adapts to Sandbox Settings:** The plugin reads the mission that the game itself selected (the setup screen selector, the loaded mission, or `/sandbox:<id>`) and keeps it. All other sandbox values (energy, economy, war, happiness) stay in the game's own globals loaded from the user profile and are never overwritten by the plugin.
+* **Crash Logging:** A vectored exception handler writes the exception code, faulting address (`game+offset`), access type, CPU registers, an 8-deep EBP frame backtrace (`FRAME+0..7`) and a 48-word stack dump to `QuickSandbox.log`. The start path logs each step, the frontend manager fields, the mode flags and the mission before and after the change.
+* **Current Status (`[*]`):** Works on 1.01 with `/sandbox` and `/sandbox:<id>`.
 
 ### 9. `[*]` StartopiaHUD (`StartopiaHUD.dll`)
 An interface and telemetry plugin aimed at exposing additional station metrics and HUD enhancements:
@@ -167,8 +169,6 @@ StartopiaPlus uses **CMake 3.20+** with `CMakePresets.json` and builds **strictl
 | `msvc-x86` | Visual Studio 2022 (`cl.exe`, Win32) | `build/msvc-x86/Release/` |
 | `ninja-release` | MSYS2 MinGW32 (`i686-w64-mingw32-gcc`, Ninja) | `build/ninja-release/Release/` |
 | `llvm-mingw-x86` | `llvm-mingw` (Clang 32-bit, Ninja) | `build/llvm-mingw-x86/Release/` |
-
-**PLEASE NOTE:** The CMake files provided have only been configured for MSVC, GCC and Clang. If you have knowledge on porting (or backporting) to other compilers, please feel free to fork and submit a push request.
 
 ### Quick Build (`build.bat`)
 Run **`build.bat`** from the repository root to choose a toolchain interactively (`[1]` MSVC 2022, `[2]` Ninja + GCC, `[3]` Ninja + Clang). Output is streamed live to the console and saved to a matching `.log` file.

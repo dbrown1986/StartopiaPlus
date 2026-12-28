@@ -7,7 +7,7 @@ Tested format: SSM version 8 (the version used by Startopia 1.01 / 1.02).
 
 ## Install
 
-1. Open Blender (3.6 or newer, including 4.x).
+1. Open Blender (3.0 or newer, including 4.x).
 2. Go to **Edit > Preferences > Add-ons**.
 3. Click **Install...** (Blender 4.2: the down-arrow menu at the top right, then
    **Install from Disk...**).
@@ -39,10 +39,51 @@ Tested format: SSM version 8 (the version used by Startopia 1.01 / 1.02).
   - Transforms are not baked: keep objects at the origin, or apply transforms
     before export if you move things.
   - Part names, parent names, material fields, corner flags, face normals,
-    vertex normals and (for animated parts) the original animation block are
-    kept.
+    vertex normals and (for animated parts) the animation block are kept.
+  - If an animated part gets more, fewer or moved vertices (for example after
+    a bevel), the add-on rebuilds the per-vertex part of its animation block.
+    Vertex Group weights (below) are written into the block: up to 4 bones
+    per vertex. A vertex with no Vertex Group weight takes the bone of the
+    nearest original vertex. The bone list, the bone frame data and the
+    animation clip list are not changed. The console prints `rebuilt
+    animation block for <part>: <old> -> <new> vertices`. Triangle changes
+    need no animation update.
+  - The rebuild needs the rest positions saved at import time. If a scene
+    was imported with an older add-on version, import the original SSM again
+    before you edit it.
+  - If an animated part's block cannot be rebuilt or checked, the export
+    stops, writes no file, and names the part in the error message.
 
-An extra **Startopia** tab in the 3D view has quick Import / Export buttons.
+**Bone weights (skinning):** the game blends up to several bones per vertex.
+
+- On import, the add-on makes one Vertex Group per bone (named as in the
+  SSM, for example `Pelvis`, `torso`, `rwing5`) and fills it with the weights
+  from the animation block. Use the **Object Data Properties > Vertex Groups**
+  tab to see or edit them. Blender modifiers such as Bevel and Subdivision
+  Surface blend these weights at new vertices, so joints stay smooth in the
+  game.
+- On export, the Vertex Group weights of each vertex are written as the
+  main bone plus extra `(bone, weight)` pairs. The add-on keeps at most 4
+  bones per vertex, drops weights below 0.1 and scales the rest to sum 1
+  (the same rules the game uses on load). Vertex Groups whose name is not a
+  bone name are ignored.
+- The original siren uses one bone per vertex, weight 1.0. After a bevel,
+  vertices at joints can blend two or more bones and the game blends their
+  motion.
+- Scenes imported with an older add-on have no Vertex Groups. They still
+  export: every vertex takes the bone of the nearest original vertex.
+
+An extra **Startopia** tab in the 3D view has quick Import / Export buttons
+and a **Bevel SSM** button:
+
+- **Bevel SSM** adds a Bevel modifier named `SSM Bevel` to each selected SSM
+  mesh object. A small dialog asks for Amount (default 20), Segments (default
+  3), Angle limit in degrees (default 30) and Clamp Overlap (default on).
+  Pressing the button again updates the `SSM Bevel` modifier on those objects
+  instead of adding a second one. Unselected objects and non-SSM meshes are
+  not touched.
+- Beveling an animated part is safe with this add-on version: its animation
+  block is rebuilt on export (see above).
 
 ## Limits
 
@@ -52,7 +93,11 @@ An extra **Startopia** tab in the 3D view has quick Import / Export buttons.
   message.
 - Light records (object type 1) are kept as empty objects and written back
   unchanged.
-- The animation block is kept byte-for-byte. It is not decoded or edited.
+- The animation block is kept byte-for-byte when the mesh vertices and
+  weights do not change. When they change, only the per-vertex section is
+  rebuilt. Each vertex can follow up to 4 bones with weights (the game
+  supports at least this many; bone numbers above 255 are not possible in
+  the file). If the block cannot be rebuilt, the export stops with an error.
 - Texture decoding supports DXT1, DXT3, DXT5 and uncompressed RGB/RGBA DDS.
   Other `.ddt` variants stop with a message in the system console.
 
@@ -62,4 +107,6 @@ An extra **Startopia** tab in the 3D view has quick Import / Export buttons.
   plain Python).
 - `ddt.py` - `.tga.ddt` (DDS) decoder and PNG writer (uses numpy, which ships
   with Blender).
+- `anim.py` - animation block reader and per-vertex rebuild helper (no
+  Blender dependency).
 - `__init__.py` - Blender import/export operators, materials, UI.
