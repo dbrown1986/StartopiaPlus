@@ -40,6 +40,7 @@ The **Startopia+** suite modernizes Startopia's 2001 engine without breaking sto
 | `DDSConv` Texture Converter | ✅ |
 | Startopia HUD Plugin (`StartopiaHUD`) | ✅ |
 | Graphics Overhaul (`StartopiaGraphics`) | ✅ |
+| Gameplay Tweaks (`GameplayTweaks`) | ✅ |
 
 **Legend:**
 * ✅ **Working State**
@@ -83,7 +84,14 @@ A self-contained Win32 GUI texture converter (statically linked, 32-bit x86) for
 
 Place compiled 32-bit `.dll` or `.asi` plugins into `<Startopia>\plugins\` to load them automatically on startup.
 
-### 5. CheeseburgerMenu (`CheeseburgerMenu.dll`)
+### 5. GameplayTweaks (`GameplayTweaks.dll`)
+An in-game gameplay options overlay powered by **Dear ImGui**, toggled via **F11**:
+* **Menu:** A small window with checkboxes. Tick a tweak to turn it on; the setting is saved in `StartopiaGameplayTweaks.ini` next to the DLL.
+* **Memau targetable:** Lets the cursor target Memau (peep type 20).
+* **Vermin targetable:** Lets the cursor target Vermin (peep type 19).
+* **Diagnostics:** Writes startup, version and hook results to `GameplayTweaks.log` next to the DLL.
+
+### 6. CheeseburgerMenu (`CheeseburgerMenu.dll`)
 *(Named in tribute to Gibbed's "Hamburger Menu" in Deus Ex: Human Revolution)*
 
 An in-game cheat, sandbox manipulation, and live memory-editing overlay powered by **Dear ImGui** (DX11 external overlay) with a **Classic Win32** fallback UI, toggled via **F12** (configurable in `StartopiaCheeseburger.ini`):
@@ -94,7 +102,7 @@ An in-game cheat, sandbox manipulation, and live memory-editing overlay powered 
 * **Live Engine Variables (`Build Changers`):** Indexes Startopia's live `BUILD SLONGS` and `BUILD FLOATS` memory lists for real-time filtering, editing, and resetting of game balance variables.
 * **Misc:** Discover all technology at once, 0-cost segments, speed up plant growth, harvest all plants at once, disable crate rot.
 
-### 6. StartopiaMusic (`StartopiaMusic.dll`)
+### 7. StartopiaMusic (`StartopiaMusic.dll`)
 A high-fidelity audio streaming replacement plugin that bypasses the engine's `22.05 kHz` `.TFA` bottleneck while keeping vanilla `.TFA` SFX, VAL dialogue, and `startopia.exe /tfa` packing intact:
 * **Multi-Format Native Playback:** Decodes lossless `.flac` (`dr_flac`), `.mp3` (`dr_mp3`), and `.ogg` (`stb_vorbis`) tracks at their native sample rates (`44.1 kHz`, `48 kHz`, `96 kHz`, etc.) into dedicated DirectSound secondary ring buffers.
 * **WAV is disabled:** Since WAV is used by the engine to convert to TFA, it is not included in the StartopiaMusic.dll in order to avoid conflicts (use flac instead).
@@ -102,12 +110,12 @@ A high-fidelity audio streaming replacement plugin that bypasses the engine's `2
 * **Persistent Deck Timelines & Focus Awareness:** Maintains independent playback clocks for Deck 0, Deck 1, and Deck 2, pauses on `Alt+Tab` or `ESC` pause menus, ducks music volume to `40%` during VAL announcements and trader voiceovers, and transitions during combat themes.
 * **Playback Hotkeys:** Supports **Numpad 4** (rewind / previous track) and **Numpad 6** (next track).
 
-### 7. StartopiaDisplay (`StartopiaDisplay.dll`)
+### 8. StartopiaDisplay (`StartopiaDisplay.dll`)
 A standalone display and window-management plugin extracted from the core menu mod to modernize Startopia's DirectDraw 7 presentation on modern Windows desktops:
 * **Windowed & Borderless Mode Enforcement:** Intercepts `CreateWindowExA`, `SetWindowLongA`, and `DirectDrawCreateEx` to force clean windowed or borderless `WS_POPUP` execution without exclusive fullscreen mode-switching crashes.
 * **Resolution Injection & Flip Emulation:** Injects custom `/r<W>x<H>x16` parameters, suppresses OS cursor conflicts, and emulates DirectDraw 7 `Flip` calls via windowed `Blt` operations (configured via `StartopiaDisplay.ini`).
 
-### 8. `[*]` QuickSandbox (`QuickSandbox.dll`)
+### 9. `[*]` QuickSandbox (`QuickSandbox.dll`)
 A fast-boot plugin designed to bypass frontend menus and drop directly into a Sandbox session:
 * **Command-Line Trigger:** Checks for `/sandbox` or `/sandbox:<id>` (defaulting to map `98`, or custom sector counts `90`–`93`) at launch; remains completely dormant during normal launches.
 * **Direct Launch:** The `startSandbox` hook does not run the native setup screen. It does the game's own Start action work right away: selects the mission, builds the frontend screens with the frontend build step only (it never calls `menuInit`, which would open the main menu and make Escape close the menu and crash), sets the current font to the default font (the loading screen text needs it when the menu is skipped), clears the sandbox screen mode bit, sets the frontend action byte `+0x18` = 1, and calls the frontend action dispatcher. This jumps straight into the station. It keeps the native direct-start flag set so the game's loading screen path runs; the game clears that flag itself when loading ends.
@@ -115,12 +123,12 @@ A fast-boot plugin designed to bypass frontend menus and drop directly into a Sa
 * **Crash Logging:** A vectored exception handler writes the exception code, faulting address (`game+offset`), access type, CPU registers, an 8-deep EBP frame backtrace (`FRAME+0..7`) and a 48-word stack dump to `QuickSandbox.log`. The start path logs each step, the frontend manager fields, the mode flags and the mission before and after the change.
 * **Current Status (`[*]`):** Works on 1.01 with `/sandbox` and `/sandbox:<id>`.
 
-### 9. `[*]` StartopiaHUD (`StartopiaHUD.dll`)
+### 10. `[*]` StartopiaHUD (`StartopiaHUD.dll`)
 An interface and telemetry plugin aimed at exposing additional station metrics and HUD enhancements:
 * **Scope:** Designed to hook Startopia's 2D rendering and UI routines and scale them dynamically with the users specified resolution.
 * **Current Status (`[*]`):** Working, let me know if you find a UI element that was missed.
 
-### 10. `[*]` StartopiaGraphics (`StartopiaGraphics.dll`)
+### 11. `[*]` StartopiaGraphics (`StartopiaGraphics.dll`)
 A loader designed to replace loading of `.SSM` and `.DDT` files from a separate assets folder:
 * **Scope:** Designed to hook Startopia's asset loading routines to redirect `.SSM` and `.DDT` file requests to a separate assets folder, enabling easier modding and asset management. This should allow for increased mesh vertices and texture definition.
 * **Current Status (`[*]`):** Working.
@@ -155,6 +163,7 @@ Alongside limiting bugs to certain plugins rather than having one large plugin t
    * `QuickSandbox.dll`
    * `StartopiaHUD.dll`
    * `StartopiaGraphics.dll`
+   * `GameplayTweaks.dll`
 4. **Configure Display Mode:** Ensure Startopia is configured to run in Windowed/Borderless mode (via `StartopiaDisplay.dll`), required if using the Dear ImGui overlay in `CheeseburgerMenu.dll`.
 5. **Launch:** Run `startopia.exe` and check `StartopiaPlugins.log` to verify all plugins loaded cleanly. If using Cheeseburger Menu, you can press **F12** in-game to open it to test if plugins are loading.
 

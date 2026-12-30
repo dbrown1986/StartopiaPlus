@@ -283,6 +283,13 @@ add_startopia_plugin(StartopiaMusic STARTOPIAAUDIO_EXPORTS
 )
 target_link_libraries(StartopiaMusic PRIVATE minhook winmm dsound)
 
+add_startopia_plugin(GameplayTweaks GAMEPLAYTWEAKS_EXPORTS
+    StartopiaPluginsLoader/GameplayTweaks/GameplayTweaksDLLMain.cpp
+)
+target_link_libraries(GameplayTweaks PRIVATE
+    minhook imgui_dx11 d3d11 d3dcompiler dxgi dwmapi comctl32 psapi
+)
+
 # ==============================================================================
 # Utilities: WAVtoTFA (Output to <build>/<Config>/tools/)
 # ==============================================================================

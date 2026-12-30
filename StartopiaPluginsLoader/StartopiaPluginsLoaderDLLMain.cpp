@@ -7,6 +7,13 @@
 #include <vector>
 #include <algorithm>
 #include <cctype>
+#include <cstdarg>
+#include <cstring>
+#include <tlhelp32.h>
+
+#if defined(_MSC_VER)
+#pragma comment(lib, "user32.lib")
+#endif
 
 #if defined(_MSC_VER)
 #pragma comment(linker, "/export:CloseDriver=C:\\Windows\\SysWOW64\\winmm.CloseDriver")
@@ -192,6 +199,592 @@
 
 static std::vector<HMODULE> g_loadedPlugins;
 
+// =============================================================================
+// Diagnostics: persistent log, crash logger, main-thread watchdog
+//
+// The loader stays in the game process for the whole session. The watchdog
+// checks the game's main message thread every second. If that thread stops
+// answering, or the process crashes, it writes the thread states, module
+// names and stack frames to StartopiaPlugins.log. The module names show if a
+// plugin or the engine itself is the cause. Settings live in
+// StartopiaPlugins.ini under [Diagnostics].
+// =============================================================================
+static FILE* g_log = nullptr;
+static CRITICAL_SECTION g_logLock;
+static bool g_logLockReady = false;
+static DWORD g_startTick = 0;
+static DWORD g_mainThreadId = 0;
+static char g_gameDir[MAX_PATH] = {};
+static char g_pluginDir[MAX_PATH] = {};
+static volatile LONG g_crashLogBusy = 0;
+static volatile LONG g_crashCount = 0;
+static volatile LONG g_watchdogRunning = 0;
+static HWND g_gameHwnd = nullptr;
+
+struct DiagConfig {
+    int watchdog;
+    int intervalMs;
+    int stallMs;
+    int heartbeatMs;
+    int threadDumpMs;
+    int dumpThreads;
+    int maxLogKB;
+};
+static DiagConfig g_cfg = { 1, 1000, 3000, 3000, 5000, 1, 4096 };
+
+struct ModuleEntry {
+    uintptr_t base;
+    uint32_t size;
+    char name[128];
+    char path[MAX_PATH];
+};
+
+struct ModuleList {
+    ModuleEntry items[256];
+    int count;
+};
+
+static void Log(const char* fmt, ...)
+{
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char line[1280];
+    std::snprintf(line, sizeof(line), "[%02u:%02u:%02u.%03u +%lums] %s\r\n",
+        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        static_cast<unsigned long>(GetTickCount() - g_startTick), msg);
+
+    if (!g_log) return;
+    bool locked = false;
+    if (g_logLockReady) {
+        for (int i = 0; i < 2000; ++i) {
+            if (TryEnterCriticalSection(&g_logLock)) {
+                locked = true;
+                break;
+            }
+            Sleep(0);
+        }
+    }
+    std::fputs(line, g_log);
+    std::fflush(g_log);
+    if (locked) LeaveCriticalSection(&g_logLock);
+}
+
+static bool SafeRead(uintptr_t addr, void* out, size_t size)
+{
+    if (addr < 0x10000) return false;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (addr + size < addr || addr + size > regionEnd) return false;
+    std::memcpy(out, reinterpret_cast<const void*>(addr), size);
+    return true;
+}
+
+static void WideToUtf8(const wchar_t* src, char* dst, size_t dstSize)
+{
+    if (!dst || dstSize == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, static_cast<int>(dstSize), nullptr, nullptr);
+    if (n <= 0) dst[0] = '\0';
+    else dst[dstSize - 1] = '\0';
+}
+
+static void TakeModuleList(ModuleList* list)
+{
+    list->count = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return;
+    MODULEENTRY32W me;
+    std::memset(&me, 0, sizeof(me));
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me)) {
+        do {
+            if (list->count >= 256) break;
+            ModuleEntry& e = list->items[list->count++];
+            e.base = reinterpret_cast<uintptr_t>(me.modBaseAddr);
+            e.size = me.modBaseSize;
+            WideToUtf8(me.szModule, e.name, sizeof(e.name));
+            WideToUtf8(me.szExePath, e.path, sizeof(e.path));
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+}
+
+static const ModuleEntry* FindModuleEntry(const ModuleList* list, uintptr_t addr, uintptr_t* outOffset)
+{
+    for (int i = 0; i < list->count; ++i) {
+        const ModuleEntry& e = list->items[i];
+        if (addr >= e.base && addr < e.base + e.size) {
+            if (outOffset) *outOffset = addr - e.base;
+            return &e;
+        }
+    }
+    if (outOffset) *outOffset = 0;
+    return nullptr;
+}
+
+static void FormatAddress(const ModuleList* list, uintptr_t addr, char* out, size_t outSize)
+{
+    uintptr_t off = 0;
+    const ModuleEntry* m = FindModuleEntry(list, addr, &off);
+    if (m) {
+        std::snprintf(out, outSize, "%s+0x%X", m->name, static_cast<unsigned int>(off));
+    } else {
+        std::snprintf(out, outSize, "0x%08X", static_cast<unsigned int>(addr));
+    }
+}
+
+static void LogStackFromFrames(const ModuleList* modules, const char* tag, uintptr_t ebp, int maxFrames)
+{
+    uintptr_t frame = ebp;
+    for (int i = 0; i < maxFrames; ++i) {
+        uintptr_t next = 0;
+        uintptr_t ret = 0;
+        if (!SafeRead(frame, &next, sizeof(next)) || !SafeRead(frame + 4, &ret, sizeof(ret))) break;
+        if (ret < 0x10000) break;
+        char loc[192];
+        FormatAddress(modules, ret, loc, sizeof(loc));
+        Log("    [FRAME:%s] #%d ebp=0x%08X ret=%s", tag, i,
+            static_cast<unsigned int>(frame), loc);
+        if (next <= frame || next - frame > 0x10000) break;
+        frame = next;
+    }
+}
+
+static void LogStackWords(const ModuleList* modules, const char* tag, uintptr_t esp, int count)
+{
+    for (int row = 0; row < count; row += 4) {
+        char line[1024];
+        int used = std::snprintf(line, sizeof(line), "    [STACK:%s] 0x%08X:", tag,
+            static_cast<unsigned int>(esp + static_cast<uintptr_t>(row) * 4));
+        if (used < 0) return;
+        for (int i = 0; row + i < count; ++i) {
+            uintptr_t val = 0;
+            if (!SafeRead(esp + static_cast<uintptr_t>(row + i) * 4, &val, sizeof(val))) break;
+            char extra[160];
+            extra[0] = '\0';
+            uintptr_t off = 0;
+            if (FindModuleEntry(modules, val, &off) != nullptr) {
+                std::snprintf(extra, sizeof(extra), "(%s+0x%X)",
+                    FindModuleEntry(modules, val, &off)->name, static_cast<unsigned int>(off));
+            }
+            int added = std::snprintf(line + used, sizeof(line) - static_cast<size_t>(used),
+                    " %08X%s", static_cast<unsigned int>(val), extra);
+            if (added < 0 || used + added >= static_cast<int>(sizeof(line))) break;
+            used += added;
+        }
+        Log("%s", line);
+    }
+}
+
+static bool DumpOneThread(const ModuleList* modules, const char* tag, DWORD tid)
+{
+    HANDLE h = OpenThread(THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, tid);
+    if (!h) {
+        Log("[THR:%s] tid=%lu OpenThread failed (err=%lu)", tag, tid, GetLastError());
+        return false;
+    }
+
+    FILETIME creation, exitTime, kernelTime, userTime;
+    double userSec = 0.0;
+    double kernelSec = 0.0;
+    if (GetThreadTimes(h, &creation, &exitTime, &kernelTime, &userTime)) {
+        ULONGLONG k = (static_cast<ULONGLONG>(kernelTime.dwHighDateTime) << 32) | kernelTime.dwLowDateTime;
+        ULONGLONG u = (static_cast<ULONGLONG>(userTime.dwHighDateTime) << 32) | userTime.dwLowDateTime;
+        userSec = static_cast<double>(u) / 1.0e7;
+        kernelSec = static_cast<double>(k) / 1.0e7;
+    }
+
+    bool haveCtx = false;
+    DWORD eip = 0, esp = 0, ebp = 0;
+    if (tid != GetCurrentThreadId() && SuspendThread(h) != static_cast<DWORD>(-1)) {
+        CONTEXT ctx;
+        std::memset(&ctx, 0, sizeof(ctx));
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(h, &ctx)) {
+            eip = static_cast<DWORD>(ctx.Eip);
+            esp = static_cast<DWORD>(ctx.Esp);
+            ebp = static_cast<DWORD>(ctx.Ebp);
+            haveCtx = true;
+        }
+        ResumeThread(h);
+    }
+
+    if (haveCtx) {
+        char loc[192];
+        FormatAddress(modules, eip, loc, sizeof(loc));
+        Log("[THR:%s] tid=%lu eip=%s esp=0x%08X ebp=0x%08X cpuUser=%.2fs cpuKernel=%.2fs",
+            tag, tid, loc, static_cast<unsigned int>(esp), static_cast<unsigned int>(ebp),
+            userSec, kernelSec);
+        LogStackFromFrames(modules, tag, ebp, 10);
+        LogStackWords(modules, tag, esp, 16);
+    } else {
+        Log("[THR:%s] tid=%lu (current thread) cpuUser=%.2fs cpuKernel=%.2fs",
+            tag, tid, userSec, kernelSec);
+    }
+    CloseHandle(h);
+    return true;
+}
+
+static void DumpAllThreads(const ModuleList* modules, const char* tag)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        Log("[THR:%s] thread snapshot failed (err=%lu)", tag, GetLastError());
+        return;
+    }
+    DWORD pid = GetCurrentProcessId();
+    THREADENTRY32 te;
+    std::memset(&te, 0, sizeof(te));
+    te.dwSize = sizeof(te);
+    int count = 0;
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != pid) continue;
+            ++count;
+            DumpOneThread(modules, tag, te.th32ThreadID);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    Log("[THR:%s] total process threads: %d", tag, count);
+}
+
+static bool StartsWithNoCase(const char* text, const char* prefix)
+{
+    if (prefix[0] == '\0') return false;
+    for (size_t i = 0; prefix[i] != '\0'; ++i) {
+        if (text[i] == '\0') return false;
+        if (std::tolower(static_cast<unsigned char>(text[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) return false;
+    }
+    return true;
+}
+
+static bool IsGameModulePath(const char* path)
+{
+    if (g_gameDir[0] == '\0') return false;
+    return StartsWithNoCase(path, g_gameDir);
+}
+
+static bool IsIgnoredException(DWORD code)
+{
+    switch (code) {
+    case 0x40010005: // DBG_CONTROL_C
+    case 0x40010006: // DBG_PRINTEXCEPTION_C
+    case 0x4001000A: // DBG_PRINTEXCEPTION_WIDE_C
+    case 0x406D1388: // MS_VC_EXCEPTION (thread name)
+    case 0x80000003: // breakpoint
+    case 0x80000004: // single step
+    case 0xE06D7363: // C++ exception
+        return true;
+    default:
+        return false;
+    }
+}
+
+static LONG CALLBACK CrashVehHandler(PEXCEPTION_POINTERS ep)
+{
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (IsIgnoredException(code)) return EXCEPTION_CONTINUE_SEARCH;
+    if (InterlockedIncrement(&g_crashCount) > 64) return EXCEPTION_CONTINUE_SEARCH;
+    if (InterlockedExchange(&g_crashLogBusy, 1) != 0) return EXCEPTION_CONTINUE_SEARCH;
+
+    static ModuleList mods;
+    TakeModuleList(&mods);
+    PCONTEXT ctx = ep->ContextRecord;
+    char loc[192];
+    FormatAddress(&mods, ctx->Eip, loc, sizeof(loc));
+
+    Log("======================================================================");
+    Log("[CRASH] Exception 0x%08X at %s (EIP=0x%08X) thread=%lu",
+        code, loc, static_cast<unsigned int>(ctx->Eip), GetCurrentThreadId());
+    Log("[CRASH] ExceptionAddress=0x%08X Flags=0x%08X Params=%lu",
+        static_cast<unsigned int>(reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress)),
+        static_cast<unsigned int>(ep->ExceptionRecord->ExceptionFlags),
+        static_cast<unsigned long>(ep->ExceptionRecord->NumberParameters));
+    if (ep->ExceptionRecord->NumberParameters >= 2) {
+        Log("[CRASH] Access type=%lu Fault address=0x%08X",
+            static_cast<unsigned long>(ep->ExceptionRecord->ExceptionInformation[0]),
+            static_cast<unsigned int>(ep->ExceptionRecord->ExceptionInformation[1]));
+    }
+    Log("[CRASH] EAX=0x%08X EBX=0x%08X ECX=0x%08X EDX=0x%08X",
+        static_cast<unsigned int>(ctx->Eax), static_cast<unsigned int>(ctx->Ebx),
+        static_cast<unsigned int>(ctx->Ecx), static_cast<unsigned int>(ctx->Edx));
+    Log("[CRASH] ESI=0x%08X EDI=0x%08X EBP=0x%08X ESP=0x%08X",
+        static_cast<unsigned int>(ctx->Esi), static_cast<unsigned int>(ctx->Edi),
+        static_cast<unsigned int>(ctx->Ebp), static_cast<unsigned int>(ctx->Esp));
+
+    uintptr_t ebp = static_cast<uintptr_t>(ctx->Ebp);
+    uintptr_t esp = static_cast<uintptr_t>(ctx->Esp);
+    LogStackFromFrames(&mods, "CRASH", ebp, 16);
+    LogStackWords(&mods, "CRASH", esp, 32);
+
+    Log("[CRASH] Modules loaded from the game folder:");
+    for (int i = 0; i < mods.count; ++i) {
+        const ModuleEntry& e = mods.items[i];
+        if (IsGameModulePath(e.path)) {
+            Log("    [MODULE] 0x%08X-0x%08X %s (%s)",
+                static_cast<unsigned int>(e.base),
+                static_cast<unsigned int>(e.base + e.size), e.name, e.path);
+        }
+    }
+    Log("[CRASH] End of crash record. The game may continue if this was handled.");
+
+    InterlockedExchange(&g_crashLogBusy, 0);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static LONG WINAPI UnhandledCrashFilter(PEXCEPTION_POINTERS ep)
+{
+    if (ep && ep->ExceptionRecord) {
+        Log("[FATAL] Unhandled exception 0x%08X at 0x%08X thread=%lu. The process is ending.",
+            ep->ExceptionRecord->ExceptionCode,
+            static_cast<unsigned int>(reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress)),
+            GetCurrentThreadId());
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void InstallCrashHandlers()
+{
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+    AddVectoredExceptionHandler(1, CrashVehHandler);
+    SetUnhandledExceptionFilter(UnhandledCrashFilter);
+}
+
+static void EnsureDefaultIni(const std::string& iniPath)
+{
+    if (GetFileAttributesA(iniPath.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+    const char* content =
+        "; Startopia+ loader diagnostics\r\n"
+        "[Diagnostics]\r\n"
+        "; 1 = watchdog and diagnostic log, 0 = off\r\n"
+        "Watchdog=1\r\n"
+        "; Main-thread check period in milliseconds\r\n"
+        "IntervalMs=1000\r\n"
+        "; Time without an answer before a STALL dump is written (ms)\r\n"
+        "StallMs=3000\r\n"
+        "; Heartbeat log line period while the game answers (ms)\r\n"
+        "HeartbeatMs=3000\r\n"
+        "; All-thread dump period (ms). 0 = only on stalls and crashes\r\n"
+        "ThreadDumpMs=5000\r\n"
+        "; 1 = dump all threads on a stall, 0 = main thread only\r\n"
+        "DumpThreads=1\r\n"
+        "; Log file is rotated above this size (KB)\r\n"
+        "MaxLogKB=4096\r\n";
+    HANDLE h = CreateFileA(iniPath.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, content, static_cast<DWORD>(std::strlen(content)), &written, nullptr);
+        CloseHandle(h);
+    }
+}
+
+static void LoadDiagConfig(const std::string& iniPath)
+{
+    g_cfg.watchdog = static_cast<int>(GetPrivateProfileIntA("Diagnostics", "Watchdog", 1, iniPath.c_str()));
+    g_cfg.intervalMs = static_cast<int>(GetPrivateProfileIntA("Diagnostics", "IntervalMs", 1000, iniPath.c_str()));
+    g_cfg.stallMs = static_cast<int>(GetPrivateProfileIntA("Diagnostics", "StallMs", 3000, iniPath.c_str()));
+    g_cfg.heartbeatMs = static_cast<int>(GetPrivateProfileIntA("Diagnostics", "HeartbeatMs", 3000, iniPath.c_str()));
+    g_cfg.threadDumpMs = static_cast<int>(GetPrivateProfileIntA("Diagnostics", "ThreadDumpMs", 5000, iniPath.c_str()));
+    g_cfg.dumpThreads = static_cast<int>(GetPrivateProfileIntA("Diagnostics", "DumpThreads", 1, iniPath.c_str()));
+    g_cfg.maxLogKB = static_cast<int>(GetPrivateProfileIntA("Diagnostics", "MaxLogKB", 4096, iniPath.c_str()));
+    if (g_cfg.intervalMs < 200) g_cfg.intervalMs = 200;
+    if (g_cfg.stallMs < 500) g_cfg.stallMs = 500;
+    if (g_cfg.heartbeatMs < 0) g_cfg.heartbeatMs = 0;
+    if (g_cfg.threadDumpMs < 0) g_cfg.threadDumpMs = 0;
+    if (g_cfg.maxLogKB < 64) g_cfg.maxLogKB = 64;
+}
+
+struct WindowSearch {
+    DWORD tid;
+    HWND hwnd;
+};
+
+static BOOL CALLBACK EnumGameWindows(HWND hwnd, LPARAM lp)
+{
+    WindowSearch* s = reinterpret_cast<WindowSearch*>(lp);
+    DWORD pid = 0;
+    DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    if (tid == s->tid && pid == GetCurrentProcessId() && IsWindowVisible(hwnd)) {
+        s->hwnd = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static const char* FindMainThreadPlugin(const ModuleList* modules, DWORD tid)
+{
+    // Read the live registers of the main thread and return the first frame
+    // that is not in the game exe. That names the DLL the thread is stuck in.
+    HANDLE h = OpenThread(THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, tid);
+    if (!h) return nullptr;
+    const char* result = nullptr;
+    if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+        CONTEXT ctx;
+        std::memset(&ctx, 0, sizeof(ctx));
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(h, &ctx)) {
+            uintptr_t ebp = static_cast<uintptr_t>(ctx.Ebp);
+            for (int i = 0; i < 24; ++i) {
+                uintptr_t next = 0;
+                uintptr_t ret = 0;
+                if (!SafeRead(ebp, &next, sizeof(next)) || !SafeRead(ebp + 4, &ret, sizeof(ret))) break;
+                uintptr_t off = 0;
+                const ModuleEntry* m = FindModuleEntry(modules, ret, &off);
+                if (m && m->base != reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)) &&
+                    StartsWithNoCase(m->path, g_gameDir)) {
+                    result = m->name;
+                    break;
+                }
+                if (next <= ebp || next - ebp > 0x10000) break;
+                ebp = next;
+            }
+        }
+        ResumeThread(h);
+    }
+    CloseHandle(h);
+    return result;
+}
+
+static DWORD WINAPI WatchdogThread(LPVOID)
+{
+    // Wait until DllMain of the loader and the plugins has returned.
+    Sleep(700);
+
+    static ModuleList mods;
+    TakeModuleList(&mods);
+    Log("[MODULES] %d modules loaded before game init:", mods.count);
+    for (int i = 0; i < mods.count; ++i) {
+        const ModuleEntry& e = mods.items[i];
+        Log("    [MODULE] 0x%08X-0x%08X %s (%s)",
+            static_cast<unsigned int>(e.base),
+            static_cast<unsigned int>(e.base + e.size),
+            IsGameModulePath(e.path) ? e.name : "system", e.path);
+    }
+
+    bool inStall = false;
+    bool pingFailed = false;
+    bool everResponsive = false;
+    DWORD firstFailTick = 0;
+    DWORD stallStartTick = 0;
+    DWORD lastHeartbeat = 0;
+    DWORD lastThreadDump = 0;
+
+    while (g_watchdogRunning) {
+        DWORD tickStart = GetTickCount();
+
+        if (!IsWindow(g_gameHwnd)) {
+            g_gameHwnd = nullptr;
+            WindowSearch search = { g_mainThreadId, nullptr };
+            EnumWindows(EnumGameWindows, reinterpret_cast<LPARAM>(&search));
+            if (search.hwnd) {
+                g_gameHwnd = search.hwnd;
+                char title[128] = {};
+                GetWindowTextA(g_gameHwnd, title, sizeof(title));
+                Log("[WATCHDOG] Main game window found: hwnd=0x%08X title=\"%s\"",
+                    static_cast<unsigned int>(reinterpret_cast<uintptr_t>(g_gameHwnd)), title);
+            }
+        }
+
+        bool responsive = true;
+        DWORD pingMs = 0;
+        if (g_gameHwnd) {
+            DWORD_PTR result = 0;
+            DWORD t0 = GetTickCount();
+            BOOL ok = SendMessageTimeoutA(g_gameHwnd, WM_NULL, 0, 0, SMTO_NORMAL, 400, &result);
+            pingMs = GetTickCount() - t0;
+            responsive = ok != FALSE;
+        }
+
+        DWORD now = GetTickCount();
+        if (!responsive) {
+            if (!pingFailed) {
+                pingFailed = true;
+                firstFailTick = now;
+            }
+            if (everResponsive && !inStall && (now - firstFailTick) >= static_cast<DWORD>(g_cfg.stallMs)) {
+                inStall = true;
+                stallStartTick = firstFailTick;
+                TakeModuleList(&mods);
+                Log("!!! [STALL] Main thread %lu did not answer for %lu ms at uptime %lu ms",
+                    g_mainThreadId, static_cast<unsigned long>(now - firstFailTick),
+                    static_cast<unsigned long>(now - g_startTick));
+                DumpOneThread(&mods, "STALL-MAIN", g_mainThreadId);
+                const char* stuckIn = FindMainThreadPlugin(&mods, g_mainThreadId);
+                if (stuckIn) {
+                    Log("!!! [STALL-HINT] Main thread is inside plugin/module: %s", stuckIn);
+                } else {
+                    Log("!!! [STALL-HINT] Main thread stack has no plugin module. See frames above.");
+                }
+                if (g_cfg.dumpThreads) DumpAllThreads(&mods, "STALL");
+                lastThreadDump = now;
+            } else if (inStall && g_cfg.threadDumpMs > 0 &&
+                       (now - lastThreadDump) >= static_cast<DWORD>(g_cfg.threadDumpMs)) {
+                TakeModuleList(&mods);
+                Log("!!! [STALL] Still stalled after %lu ms",
+                    static_cast<unsigned long>(now - stallStartTick));
+                DumpOneThread(&mods, "STALL-MAIN", g_mainThreadId);
+                if (g_cfg.dumpThreads) DumpAllThreads(&mods, "STALL");
+                lastThreadDump = now;
+            }
+            Log("[WATCHDOG] ping timeout (%lu ms) at uptime %lu ms%s",
+                static_cast<unsigned long>(pingMs),
+                static_cast<unsigned long>(now - g_startTick),
+                inStall ? " [STALLED]" : "");
+        } else {
+            everResponsive = true;
+            if (pingFailed) {
+                pingFailed = false;
+                if (inStall) {
+                    inStall = false;
+                    Log("!!! [STALL-END] Main thread answered again after %lu ms",
+                        static_cast<unsigned long>(now - stallStartTick));
+                }
+            }
+            if (g_cfg.heartbeatMs > 0 && (now - lastHeartbeat) >= static_cast<DWORD>(g_cfg.heartbeatMs)) {
+                lastHeartbeat = now;
+                FILETIME creation, exitTime, kernelTime, userTime;
+                double userSec = 0.0;
+                double kernelSec = 0.0;
+                if (GetProcessTimes(GetCurrentProcess(), &creation, &exitTime, &kernelTime, &userTime)) {
+                    ULONGLONG k = (static_cast<ULONGLONG>(kernelTime.dwHighDateTime) << 32) | kernelTime.dwLowDateTime;
+                    ULONGLONG u = (static_cast<ULONGLONG>(userTime.dwHighDateTime) << 32) | userTime.dwLowDateTime;
+                    userSec = static_cast<double>(u) / 1.0e7;
+                    kernelSec = static_cast<double>(k) / 1.0e7;
+                }
+                Log("[WATCHDOG] alive uptime=%lu ms ping=%lu ms cpuUser=%.2fs cpuKernel=%.2fs",
+                    static_cast<unsigned long>(now - g_startTick),
+                    static_cast<unsigned long>(pingMs), userSec, kernelSec);
+            }
+            if (g_cfg.dumpThreads && g_cfg.threadDumpMs > 0 &&
+                (now - lastThreadDump) >= static_cast<DWORD>(g_cfg.threadDumpMs)) {
+                lastThreadDump = now;
+                TakeModuleList(&mods);
+                DumpAllThreads(&mods, "TICK");
+            }
+        }
+
+        DWORD spent = GetTickCount() - tickStart;
+        DWORD sleepMs = static_cast<DWORD>(g_cfg.intervalMs);
+        Sleep(spent < sleepMs ? sleepMs - spent : 50);
+    }
+    return 0;
+}
+
 static std::string GetGameDirectory()
 {
     char exePath[MAX_PATH] = {};
@@ -299,24 +892,63 @@ static bool IsValid32BitDll(const std::string& dllPath)
     return valid;
 }
 
+static bool g_pluginsLoaded = false;
+
 static void LoadAllPlugins()
 {
+    g_startTick = GetTickCount();
+    g_mainThreadId = GetCurrentThreadId();
+
     std::string gameDir = GetGameDirectory();
+    std::snprintf(g_gameDir, sizeof(g_gameDir), "%s", gameDir.c_str());
     std::string pluginDir = gameDir + "plugins\\";
+    std::snprintf(g_pluginDir, sizeof(g_pluginDir), "%s", pluginDir.c_str());
     CreateDirectoryA(pluginDir.c_str(), nullptr);
 
+    std::string iniPath = gameDir + "StartopiaPlugins.ini";
+    EnsureDefaultIni(iniPath);
+    LoadDiagConfig(iniPath);
+
     std::string logPath = gameDir + "StartopiaPlugins.log";
-    FILE* logFile = std::fopen(logPath.c_str(), "w");
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExA(logPath.c_str(), GetFileExInfoStandard, &fad)) {
+            ULONGLONG size = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+            if (size > static_cast<ULONGLONG>(g_cfg.maxLogKB) * 1024ULL) {
+                std::string oldPath = gameDir + "StartopiaPlugins.old.log";
+                DeleteFileA(oldPath.c_str());
+                MoveFileA(logPath.c_str(), oldPath.c_str());
+            }
+        }
+    }
+    InitializeCriticalSection(&g_logLock);
+    g_logLockReady = true;
+    g_log = std::fopen(logPath.c_str(), "w");
+
+    char exePath[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+    SYSTEMTIME localTime;
+    GetLocalTime(&localTime);
+
+    Log("==================== Startopia+ Plugins Loader ====================");
+    Log("[SESSION] %04u-%02u-%02u %02u:%02u:%02u local",
+        localTime.wYear, localTime.wMonth, localTime.wDay,
+        localTime.wHour, localTime.wMinute, localTime.wSecond);
+    Log("[SESSION] exe=%s", exePath);
+    Log("[SESSION] loader base=0x%08X game main thread=%lu",
+        static_cast<unsigned int>(reinterpret_cast<uintptr_t>(GetModuleHandleA("StartopiaPluginsLoader.dll"))),
+        g_mainThreadId);
+
+    InstallCrashHandlers();
+    Log("[OK] Crash handlers installed (first-chance VEH and unhandled filter).");
 
     DWORD gameTimeStamp = 0;
     const char* gameBuild = DetectGameBuild(&gameTimeStamp);
-    if (logFile) {
-        if (gameBuild) {
-            std::fprintf(logFile, "[INFO] Startopia %s (TimeDateStamp=0x%08X)\n", gameBuild, static_cast<unsigned int>(gameTimeStamp));
-        } else {
-            std::fprintf(logFile, "[WARN] Unknown Startopia build (TimeDateStamp=0x%08X); loading plugins anyway\n",
-                static_cast<unsigned int>(gameTimeStamp));
-        }
+    if (gameBuild) {
+        Log("[INFO] Startopia %s (TimeDateStamp=0x%08X)", gameBuild, static_cast<unsigned int>(gameTimeStamp));
+    } else {
+        Log("[WARN] Unknown Startopia build (TimeDateStamp=0x%08X); loading plugins anyway",
+            static_cast<unsigned int>(gameTimeStamp));
     }
 
     const char* patterns[2] = { "*.dll", "*.asi" };
@@ -344,41 +976,69 @@ static void LoadAllPlugins()
     std::sort(candidateFiles.begin(), candidateFiles.end());
     candidateFiles.erase(std::unique(candidateFiles.begin(), candidateFiles.end()), candidateFiles.end());
 
+    Log("[INFO] Plugin folder: %s (%u candidate file(s))", pluginDir.c_str(),
+        static_cast<unsigned>(candidateFiles.size()));
+
     for (const std::string& fileName : candidateFiles) {
         std::string fullPath = pluginDir + fileName;
 
         if (!IsValid32BitDll(fullPath)) {
-            if (logFile) std::fprintf(logFile, "[SKIP] %s (not a valid 32-bit x86 DLL)\n", fileName.c_str());
+            Log("[SKIP] %s (not a valid 32-bit x86 DLL)", fileName.c_str());
             continue;
         }
 
+        Log("[PLUGIN] Loading %s ...", fileName.c_str());
         SetDllDirectoryA(pluginDir.c_str());
+        DWORD loadStart = GetTickCount();
         HMODULE hPlugin = LoadLibraryA(fullPath.c_str());
+        DWORD loadMs = GetTickCount() - loadStart;
+        DWORD loadErr = GetLastError();
         SetDllDirectoryA(nullptr);
 
         if (hPlugin != nullptr) {
             g_loadedPlugins.push_back(hPlugin);
+            Log("[OK] Loaded %s at 0x%08X (LoadLibrary took %lu ms)",
+                fileName.c_str(), static_cast<unsigned int>(reinterpret_cast<uintptr_t>(hPlugin)),
+                static_cast<unsigned long>(loadMs));
 
             using InitFn = void (*)();
-            auto pInitAsi = reinterpret_cast<InitFn>(GetProcAddress(hPlugin, "InitializeASI"));
+            InitFn pInitAsi = reinterpret_cast<InitFn>(GetProcAddress(hPlugin, "InitializeASI"));
             if (pInitAsi) {
+                Log("[PLUGIN] Calling InitializeASI in %s at 0x%08X ...",
+                    fileName.c_str(), static_cast<unsigned int>(reinterpret_cast<uintptr_t>(pInitAsi)));
+                DWORD initStart = GetTickCount();
                 pInitAsi();
-            }
-
-            if (logFile) {
-                std::fprintf(logFile, "[OK] Loaded %s at 0x%08X\n",
-                    fileName.c_str(), static_cast<unsigned int>(reinterpret_cast<uintptr_t>(hPlugin)));
+                Log("[OK] InitializeASI in %s returned after %lu ms",
+                    fileName.c_str(), static_cast<unsigned long>(GetTickCount() - initStart));
+            } else {
+                Log("[PLUGIN] %s has no InitializeASI export (DllMain only)", fileName.c_str());
             }
         }
         else {
-            if (logFile) {
-                std::fprintf(logFile, "[ERROR] Failed to load %s (Win32 Error %lu)\n",
-                    fileName.c_str(), GetLastError());
-            }
+            Log("[ERROR] Failed to load %s (Win32 Error %lu, %lu ms)",
+                fileName.c_str(), static_cast<unsigned long>(loadErr),
+                static_cast<unsigned long>(loadMs));
         }
     }
 
-    if (logFile) std::fclose(logFile);
+    Log("[INFO] Plugin load pass complete: %u plugin(s) loaded.",
+        static_cast<unsigned>(g_loadedPlugins.size()));
+
+    g_pluginsLoaded = true;
+    if (g_cfg.watchdog) {
+        g_watchdogRunning = 1;
+        HANDLE hWatch = CreateThread(nullptr, 0, WatchdogThread, nullptr, 0, nullptr);
+        if (hWatch) {
+            CloseHandle(hWatch);
+            Log("[OK] Watchdog thread started (interval=%d ms, stall=%d ms, heartbeat=%d ms, threadDump=%d ms).",
+                g_cfg.intervalMs, g_cfg.stallMs, g_cfg.heartbeatMs, g_cfg.threadDumpMs);
+        } else {
+            g_watchdogRunning = 0;
+            Log("[WARN] Could not start watchdog thread (err=%lu).", GetLastError());
+        }
+    } else {
+        Log("[INFO] Watchdog disabled in StartopiaPlugins.ini.");
+    }
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
@@ -390,6 +1050,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         }
     }
     else if (reason == DLL_PROCESS_DETACH) {
+        g_watchdogRunning = 0;
+        if (g_pluginsLoaded) {
+            Log("[EXIT] Process detach: game is closing (uptime %lu ms).",
+                static_cast<unsigned long>(GetTickCount() - g_startTick));
+        }
         for (auto it = g_loadedPlugins.rbegin(); it != g_loadedPlugins.rend(); ++it) {
             FreeLibrary(*it);
         }

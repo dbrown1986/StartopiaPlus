@@ -770,6 +770,149 @@ std::string ImageFormatFromFile(const char* path)
     return ImageFormatName(path, magic, got);
 }
 
+std::string BaseName(const std::string& path)
+{
+    size_t pos = path.find_last_of("\\/");
+    return (pos == std::string::npos) ? path : path.substr(pos + 1);
+}
+
+// Bilinear resize for one-channel data (alpha masks).
+std::vector<unsigned char> ResizeGray(const std::vector<unsigned char>& src, int sw, int sh,
+                                      int dw, int dh)
+{
+    std::vector<unsigned char> dst(static_cast<size_t>(dw) * static_cast<size_t>(dh));
+    const float scaleX = static_cast<float>(sw) / static_cast<float>(dw);
+    const float scaleY = static_cast<float>(sh) / static_cast<float>(dh);
+    for (int dy = 0; dy < dh; ++dy) {
+        float fy = (static_cast<float>(dy) + 0.5f) * scaleY - 0.5f;
+        int y0 = static_cast<int>(std::floor(fy));
+        float ty = fy - static_cast<float>(y0);
+        int y1 = y0 + 1;
+        if (y0 < 0) y0 = 0;
+        if (y0 >= sh) y0 = sh - 1;
+        if (y1 < 0) y1 = 0;
+        if (y1 >= sh) y1 = sh - 1;
+        for (int dx = 0; dx < dw; ++dx) {
+            float fx = (static_cast<float>(dx) + 0.5f) * scaleX - 0.5f;
+            int x0 = static_cast<int>(std::floor(fx));
+            float tx = fx - static_cast<float>(x0);
+            int x1 = x0 + 1;
+            if (x0 < 0) x0 = 0;
+            if (x0 >= sw) x0 = sw - 1;
+            if (x1 < 0) x1 = 0;
+            if (x1 >= sw) x1 = sw - 1;
+            const float top = src[static_cast<size_t>(y0) * sw + x0] * (1.0f - tx)
+                            + src[static_cast<size_t>(y0) * sw + x1] * tx;
+            const float bottom = src[static_cast<size_t>(y1) * sw + x0] * (1.0f - tx)
+                               + src[static_cast<size_t>(y1) * sw + x1] * tx;
+            float value = top * (1.0f - ty) + bottom * ty;
+            if (value < 0.0f) value = 0.0f;
+            if (value > 255.0f) value = 255.0f;
+            dst[static_cast<size_t>(dy) * dw + dx] = static_cast<unsigned char>(value + 0.5f);
+        }
+    }
+    return dst;
+}
+
+// Reads one value per pixel from a mask file. DDT/DDS masks use their alpha
+// channel. Image masks use their alpha channel when it varies, and otherwise
+// the luminance (for example a greyscale PNG mask).
+bool LoadMaskGray(const char* maskPath, int& width, int& height,
+                  std::vector<unsigned char>& gray, std::string& error)
+{
+    std::vector<unsigned char> rgba;
+    bool fromDds = false;
+    unsigned char magic[8] = { 0 };
+    size_t magicSize = 0;
+    {
+        FILE* file = nullptr;
+#if defined(_MSC_VER)
+        if (fopen_s(&file, maskPath, "rb") != 0) file = nullptr;
+#else
+        file = fopen(maskPath, "rb");
+#endif
+        if (!file) {
+            error = "the file could not be opened";
+            return false;
+        }
+        magicSize = fread(magic, 1, sizeof(magic), file);
+        fclose(file);
+    }
+    if (magicSize >= 4 && memcmp(magic, "DDS ", 4) == 0) {
+        std::vector<unsigned char> bytes;
+        DdsInfo info;
+        if (!ReadWholeFile(maskPath, bytes, error)) return false;
+        if (!DecodeDds(bytes, rgba, info, error)) return false;
+        width = info.width;
+        height = info.height;
+        fromDds = true;
+    }
+    else {
+        int channels = 0;
+        if (!stbi_info(maskPath, &width, &height, &channels)) {
+            error = "not a readable image or DDT/DDS texture";
+            return false;
+        }
+        if (width <= 0 || height <= 0 || width > kMaxDecodeSize || height > kMaxDecodeSize
+            || static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxDecodePixels) {
+            error = "the image size is invalid or above the supported limit of 64 megapixels";
+            return false;
+        }
+        int fileChannels = 0;
+        unsigned char* decoded = stbi_load(maskPath, &width, &height, &fileChannels, 4);
+        if (!decoded) {
+            error = "the image data could not be decoded";
+            return false;
+        }
+        const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+        rgba.assign(decoded, decoded + byteCount);
+        stbi_image_free(decoded);
+    }
+
+    const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    gray.resize(count);
+    if (fromDds || HasAlpha(rgba.data(), width, height)) {
+        for (size_t i = 0; i < count; ++i) gray[i] = rgba[i * 4 + 3];
+    }
+    else {
+        for (size_t i = 0; i < count; ++i) {
+            gray[i] = static_cast<unsigned char>(
+                (77u * rgba[i * 4 + 0] + 150u * rgba[i * 4 + 1] + 29u * rgba[i * 4 + 2] + 128u) >> 8);
+        }
+    }
+    return true;
+}
+
+// Combines the alpha of maskPath into the RGBA pixels. The mask is resized to
+// the image size when needed and multiplied with the existing alpha, so an
+// opaque image gets the mask alpha unchanged.
+bool ApplyAlphaMask(const char* maskPath, std::vector<unsigned char>& pixels, int width, int height,
+                    std::string& applied, std::string& error)
+{
+    int maskW = 0;
+    int maskH = 0;
+    std::vector<unsigned char> gray;
+    if (!LoadMaskGray(maskPath, maskW, maskH, gray, error)) {
+        error = std::string("alpha mask '") + BaseName(maskPath) + "': " + error;
+        return false;
+    }
+    if (maskW != width || maskH != height) {
+        gray = ResizeGray(gray, maskW, maskH, width, height);
+    }
+    const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    for (size_t i = 0; i < count; ++i) {
+        const unsigned int a = pixels[i * 4 + 3];
+        const unsigned int m = gray[i];
+        pixels[i * 4 + 3] = static_cast<unsigned char>((a * m + 127u) / 255u);
+    }
+    char text[280];
+    snprintf(text, sizeof(text), "Applied alpha from mask %s (%dx%d%s)",
+             BaseName(maskPath).c_str(), maskW, maskH,
+             (maskW != width || maskH != height) ? ", resized to the image size" : "");
+    applied = text;
+    return true;
+}
+
 bool EncodeDdt(const char* destPath, const unsigned char* srcPixels, int srcW, int srcH,
                bool sourceIsDds, const DdsInfo& ddsInfo, DdsConversionReport& report)
 {
@@ -979,7 +1122,7 @@ const char* DdsOutputFormatName(DdsOutputFormat format)
     }
 }
 
-bool DecodeDdsPreview(const char* sourcePath, DdsPreviewImage* image) try
+bool DecodeDdsPreview(const char* sourcePath, DdsPreviewImage* image, const char* alphaMaskPath) try
 {
     if (!image) return false;
     *image = DdsPreviewImage();
@@ -1034,6 +1177,12 @@ bool DecodeDdsPreview(const char* sourcePath, DdsPreviewImage* image) try
     }
 
     DdsConversionReport report;
+    if (alphaMaskPath && alphaMaskPath[0]) {
+        std::string applied;
+        std::string maskError;
+        if (!ApplyAlphaMask(alphaMaskPath, pixels, width, height, applied, maskError)) return false;
+        image->alphaMask = applied;
+    }
     RepairAlphaAndSolidColor(pixels, width, height, report);
 
     image->width = width;
@@ -1050,7 +1199,8 @@ catch (const std::bad_alloc&) {
 }
 
 bool ConvertDdsTexture(const char* sourcePath, const char* destPath,
-                       DdsOutputFormat requestedFormat, DdsConversionReport* report) try
+                       DdsOutputFormat requestedFormat, DdsConversionReport* report,
+                       const char* alphaMaskPath) try
 {
     DdsConversionReport local;
     DdsConversionReport& r = report ? *report : local;
@@ -1141,6 +1291,15 @@ bool ConvertDdsTexture(const char* sourcePath, const char* destPath,
 
     r.sourceWidth = srcW;
     r.sourceHeight = srcH;
+    if (alphaMaskPath && alphaMaskPath[0]) {
+        std::string applied;
+        std::string maskError;
+        if (!ApplyAlphaMask(alphaMaskPath, pixels, srcW, srcH, applied, maskError)) {
+            SetError(r, maskError);
+            return false;
+        }
+        r.alphaMask = applied;
+    }
     RepairAlphaAndSolidColor(pixels, srcW, srcH, r);
     r.alpha = HasAlpha(pixels.data(), srcW, srcH);
 

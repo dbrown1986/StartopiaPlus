@@ -44,7 +44,11 @@ StartopiaPluginsLoader/
 WAVtoTFA/
 DDSConv/                         standalone TGA/PNG/JPG/JPEG/BMP <-> DDT GUI tool
   DDSConvCore.cpp/.h             converter core (no Windows dependencies)
-  DDSConvGui.cpp                 Win32 GUI, batch conversion and image preview
+  DDSConvGui.cpp                 Win32 GUI, batch conversion, preview, full-size view, alpha mask, Gemini and built-in AI upscale
+  GeminiUpscale.cpp/.h           Gemini API upscale client (WinHTTP, API key from gemini_key.txt)
+  UpscaylUpscale.cpp/.h          built-in AI upscale: starts the bundled Upscayl engine (upscayl-bin.exe) as a child process
+  AGENTS.md                      default Gemini upscale instructions; copied next to DDSConv.exe at build
+  Upscayl/                       bundled Upscayl engine (upscayl-bin.exe, vcomp140.dll), models/ (ncnn models), licence files
   stb_image.h, stb_image_write.h, stb_dxt.h
 ```
 

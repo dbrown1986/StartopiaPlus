@@ -34,6 +34,7 @@ if errorlevel 1 (
 )
 
 :build
+call :fix_time
 echo.
 echo Logging build output to %LOG%...
 powershell -NoProfile -Command "& { Write-Output '=== Configuring %CFG% ==='; cmake --preset %CFG% 2>&1; if ($LASTEXITCODE -ne 0) { Write-Output 'Configure failed!'; exit $LASTEXITCODE }; Write-Output ''; Write-Output '=== Building %BLD% ==='; cmake --build --preset %BLD% 2>&1 } | Tee-Object -FilePath '%LOG%'"
@@ -56,11 +57,18 @@ echo ========================================
 pause
 exit /b 0
 
+:fix_time
+rem Files with a timestamp in the future make Ninja re-run CMake forever
+rem ("manifest 'build.ninja' still dirty after 100 tries"). Reset such files.
+powershell -NoProfile -Command "$now = Get-Date; Get-ChildItem -LiteralPath '.' -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\build\\' -and $_.LastWriteTime -gt $now } | ForEach-Object { $_.LastWriteTime = $now }"
+exit /b 0
+
 :buildone
 set "CFG=%~1"
 set "BLD=%~2"
 set "LOG=%~3"
 set "NAME=%~4"
+call :fix_time
 echo.
 echo ----------------------------------------
 echo Testing %NAME% (%CFG%)

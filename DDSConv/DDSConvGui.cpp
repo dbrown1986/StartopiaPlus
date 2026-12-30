@@ -20,10 +20,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "DDSConvCore.h"
+#include "GeminiUpscale.h"
+#include "UpscaylUpscale.h"
 
 #if defined(_MSC_VER)
 #pragma comment(lib, "user32.lib")
@@ -48,10 +51,26 @@ enum ControlID {
     IDC_BTN_CONVERT = 210,
     IDC_BTN_ABOUT = 211,
     IDC_BTN_EXIT = 212,
-    IDC_BTN_PREVIEW = 213
+    IDC_BTN_PREVIEW = 213,
+    IDC_EDIT_ALPHA = 214,
+    IDC_BTN_ALPHA_FILE = 215,
+    IDC_BTN_ALPHA_FOLDER = 216,
+    IDC_CHK_ALPHA = 217,
+    IDC_CHK_UPSCALE = 218,
+    IDC_EDIT_KEY = 219,
+    IDC_BTN_GETKEY = 220,
+    IDC_BTN_KEYHELP = 221,
+    IDC_CHK_UPSCAYL = 222,
+    IDC_COMBO_UPSCAYL = 223
 };
 
 HWND g_hEditInput = nullptr;
+HWND g_hEditAlpha = nullptr;
+HWND g_hChkAlpha = nullptr;
+HWND g_hChkUpscale = nullptr;
+HWND g_hChkUpscayl = nullptr;
+HWND g_hComboUpscayl = nullptr;
+HWND g_hEditKey = nullptr;
 HWND g_hEditOutput = nullptr;
 HWND g_hLblOutput = nullptr;
 HWND g_hComboFormat = nullptr;
@@ -60,14 +79,18 @@ HWND g_hLblStatus = nullptr;
 HFONT g_hFont = nullptr;
 
 std::vector<std::string> g_inputs;
+std::vector<UpscaylModel> g_upscaylModels;
 bool g_batchMode = false;
 
 const char* kPreviewClassName = "StartopiaDdsPreviewClass";
+const char* kFullSizeClassName = "StartopiaDdsFullSizeClass";
 
 struct PreviewState {
-    std::vector<unsigned char> bgra;   // Top-down, 32 bits per pixel
+    std::shared_ptr<std::vector<unsigned char>> bgra; // Top-down, 32 bits per pixel
     int width = 0;
     int height = 0;
+    std::string title;                 // File name shown in the full-size window title
+    std::string warning;               // Shown as a banner above the image when set
 };
 
 HWND g_hPreviewWnd = nullptr;
@@ -204,6 +227,309 @@ void SortAndUnique(std::vector<std::string>& files)
     files.erase(std::unique(files.begin(), files.end()), files.end());
 }
 
+std::string TrimStr(const std::string& text)
+{
+    size_t start = 0;
+    size_t end = text.size();
+    while (start < end && (text[start] == ' ' || text[start] == '\t')) ++start;
+    while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t')) --end;
+    return text.substr(start, end - start);
+}
+
+// Base name without folder, extension, or the old ".tga" part of "name.tga.ddt".
+std::string FileStemKey(const std::string& path)
+{
+    std::string stem = GetFileStem(path);
+    if (EndsWithNoCase(stem, ".tga")) stem.resize(stem.size() - 4);
+    return ToLowerStr(stem);
+}
+
+bool SamePathNoCase(const std::string& a, const std::string& b)
+{
+    return ToLowerStr(a) == ToLowerStr(b);
+}
+
+// Works out which alpha mask file to use for one input. alphaSource can be
+// empty (no mask), a mask file, or a folder with a file that has the same base
+// name as the input.
+bool ResolveAlphaMaskFor(const std::string& input, const std::string& alphaSource,
+                         std::string& maskFile, std::string& error)
+{
+    maskFile.clear();
+    if (alphaSource.empty()) return true;
+
+    DWORD attr = GetFileAttributesA(alphaSource.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        error = "the alpha mask path does not exist: " + alphaSource;
+        return false;
+    }
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        maskFile = alphaSource;
+        return true;
+    }
+
+    const std::string key = FileStemKey(input);
+    static const char* kExts[] = { ".ddt", ".dds", ".tga", ".png", ".bmp", ".jpg", ".jpeg" };
+    std::vector<std::string> entries;
+    ScanFolder(alphaSource, entries);
+    for (size_t e = 0; e < sizeof(kExts) / sizeof(kExts[0]); ++e) {
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (!EndsWithNoCase(entries[i], kExts[e])) continue;
+            if (SamePathNoCase(entries[i], input)) continue;
+            if (FileStemKey(entries[i]) != key) continue;
+            maskFile = entries[i];
+            return true;
+        }
+    }
+    error = "no alpha mask file with the same name as " + GetFileNameOnly(input)
+        + " was found in " + alphaSource;
+    return false;
+}
+
+// Folder that contains DDSConv.exe.
+std::string GetExeDir()
+{
+    char path[MAX_PATH] = { 0 };
+    DWORD len = GetModuleFileNameA(nullptr, path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return "";
+    return GetParentDir(std::string(path, len));
+}
+
+bool GetCheck(HWND hWnd, int id)
+{
+    HWND ctrl = GetDlgItem(hWnd, id);
+    return ctrl && SendMessageA(ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+
+// Looks for a default alpha mask with the same base name as the input in an
+// "AlphaMasks" folder next to the input file or next to DDSConv.exe.
+bool ResolveDefaultAlphaMaskFor(const std::string& input, std::string& maskFile)
+{
+    maskFile.clear();
+    std::vector<std::string> dirs;
+    std::string inputDir = GetParentDir(input);
+    if (!inputDir.empty()) dirs.push_back(JoinPath(inputDir, "AlphaMasks"));
+    std::string exeDir = GetExeDir();
+    if (!exeDir.empty()) dirs.push_back(JoinPath(exeDir, "AlphaMasks"));
+    for (size_t i = 0; i < dirs.size(); ++i) {
+        if (!IsDirectoryPath(dirs[i])) continue;
+        std::string error;
+        if (ResolveAlphaMaskFor(input, dirs[i], maskFile, error)) return true;
+    }
+    maskFile.clear();
+    return false;
+}
+
+// Chooses the alpha mask for one input. useMask comes from the checkbox,
+// alphaSource from the mask field (file or folder, may be empty), and
+// inputHasAlpha says if the picture being converted already has transparent
+// pixels. Returns false only when a mask chosen by the user cannot be used.
+bool ChooseAlphaMaskFor(const std::string& input, bool useMask, const std::string& alphaSource,
+                        bool inputHasAlpha, std::string& maskFile, std::string& note,
+                        std::string& error)
+{
+    maskFile.clear();
+    note.clear();
+    if (!useMask) return true;
+    if (inputHasAlpha) {
+        note = "Alpha mask not needed: the image already has transparency";
+        return true;
+    }
+    if (!alphaSource.empty()) {
+        if (!ResolveAlphaMaskFor(input, alphaSource, maskFile, error)) return false;
+        return true;
+    }
+    if (ResolveDefaultAlphaMaskFor(input, maskFile)) {
+        note = "Default alpha mask applied from AlphaMasks folder";
+        return true;
+    }
+    note = "No alpha mask found (looked in AlphaMasks next to the input and next to DDSConv.exe)";
+    return true;
+}
+
+struct UpscaleOutcome {
+    bool success = false;
+    std::string tempPath;
+    std::string note;
+    std::string error;
+};
+
+enum class UpscaleChoice {
+    None,
+    Gemini,
+    Upscayl
+};
+
+UpscaleChoice GetUpscaleChoice(HWND hParent)
+{
+    if (GetCheck(hParent, IDC_CHK_UPSCAYL)) return UpscaleChoice::Upscayl;
+    if (GetCheck(hParent, IDC_CHK_UPSCALE)) return UpscaleChoice::Gemini;
+    return UpscaleChoice::None;
+}
+
+std::string SelectedUpscaylModel()
+{
+    if (g_upscaylModels.empty()) return "";
+    int sel = static_cast<int>(SendMessageA(g_hComboUpscayl, CB_GETCURSEL, 0, 0));
+    if (sel < 0 || sel >= static_cast<int>(g_upscaylModels.size())) sel = 0;
+    return g_upscaylModels[static_cast<size_t>(sel)].id;
+}
+
+bool UpscaylUpscaleAvailableCheck(HWND hParent)
+{
+    std::string error;
+    if (UpscaylAvailable(&error)) return true;
+    MessageBoxA(hParent, error.c_str(), "Built-in AI Upscale Not Available",
+                MB_ICONWARNING | MB_OK);
+    return false;
+}
+
+std::string TempFilePath(const char* prefix, const char* ext)
+{
+    char tempDir[MAX_PATH] = { 0 };
+    DWORD tempLen = GetTempPathA(MAX_PATH, tempDir);
+    static int counter = 0;
+    ++counter;
+    char name[128];
+    snprintf(name, sizeof(name), "%s_%lu_%d%s", prefix,
+             static_cast<unsigned long>(GetCurrentProcessId()), counter, ext);
+    return JoinPath(tempLen > 0 ? std::string(tempDir) : std::string("."), name);
+}
+
+// Upscales the decoded input image with the bundled Upscayl engine and writes
+// the result to a temporary PNG file.
+bool UpscaleWithLocalAi(HWND hParent, const std::string& input, const DdsPreviewImage& source,
+                        const std::string& modelId, UpscaleOutcome& out)
+{
+    out = UpscaleOutcome();
+    if (modelId.empty()) {
+        out.error = "no Upscayl model is selected";
+        return false;
+    }
+    std::vector<unsigned char> png;
+    if (!EncodePngRgba(source.rgba.data(), source.width, source.height, png)) {
+        out.error = "could not prepare the image for the built-in upscaler";
+        return false;
+    }
+
+    std::string tempIn = TempFilePath("ddsconv_upscayl_in", ".png");
+    FILE* file = nullptr;
+#if defined(_MSC_VER)
+    if (fopen_s(&file, tempIn.c_str(), "wb") != 0) file = nullptr;
+#else
+    file = fopen(tempIn.c_str(), "wb");
+#endif
+    if (!file) {
+        out.error = "could not write a temporary input image";
+        return false;
+    }
+    size_t written = fwrite(png.data(), 1, png.size(), file);
+    fclose(file);
+    if (written != png.size()) {
+        DeleteFileA(tempIn.c_str());
+        out.error = "could not write a temporary input image";
+        return false;
+    }
+
+    out.tempPath = TempFilePath("ddsconv_upscayl_out", ".png");
+    SetWindowTextA(g_hLblStatus, ("Upscaling " + GetFileNameOnly(input)
+        + " with the built-in AI upscaler...").c_str());
+    UpdateWindow(hParent);
+    HCURSOR oldCursor = SetCursor(LoadCursorA(nullptr, IDC_WAIT));
+
+    std::string log;
+    std::string error;
+    bool ok = RunUpscayl(tempIn, out.tempPath, modelId, log, error);
+    SetCursor(oldCursor);
+    DeleteFileA(tempIn.c_str());
+    if (!ok) {
+        DeleteFileA(out.tempPath.c_str());
+        out.tempPath.clear();
+        out.error = error.empty() ? "Upscayl upscale failed" : error;
+        return false;
+    }
+
+    out.note = "Upscaled with Upscayl (" + modelId + ", 4x)";
+    out.success = true;
+    return true;
+}
+
+bool GeminiUpscaleAvailableCheck(HWND hParent, std::string& apiKey)
+{
+    apiKey = TrimStr(GetWindowTextStr(g_hEditKey));
+    if (apiKey.empty()) {
+        MessageBoxA(hParent,
+            "Upscale with Gemini is checked, but no Gemini API key is entered.\n\n"
+            "1. Click Get API Key (opens Google AI Studio in your browser).\n"
+            "2. Sign in and click Create API key.\n"
+            "3. Copy the key (it starts with AIza) and paste it into the Gemini API key box.",
+            "Gemini API Key Needed", MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    SaveGeminiApiKey(apiKey);
+    return true;
+}
+
+// Sends the decoded input image to Gemini and writes the returned image to a
+// temporary PNG file. On success outcome holds the temp file path and a note.
+bool UpscaleWithGemini(HWND hParent, const std::string& input, const DdsPreviewImage& source,
+                       const std::string& apiKey, UpscaleOutcome& out)
+{
+    out = UpscaleOutcome();
+    std::vector<unsigned char> png;
+    if (!EncodePngRgba(source.rgba.data(), source.width, source.height, png)) {
+        out.error = "could not prepare the image for Gemini";
+        return false;
+    }
+
+    SetWindowTextA(g_hLblStatus, ("Upscaling " + GetFileNameOnly(input)
+        + " with Gemini. This can take up to a minute...").c_str());
+    UpdateWindow(hParent);
+    HCURSOR oldCursor = SetCursor(LoadCursorA(nullptr, IDC_WAIT));
+
+    GeminiUpscaleResult result;
+    bool ok = UpscaleImageWithGemini(png.data(), png.size(), source.width, source.height,
+                                     apiKey, LoadUpscaleInstructions(), &result);
+    SetCursor(oldCursor);
+    if (!ok) {
+        out.error = result.error.empty() ? "Gemini upscale failed" : result.error;
+        return false;
+    }
+
+    char tempDir[MAX_PATH] = { 0 };
+    DWORD tempLen = GetTempPathA(MAX_PATH, tempDir);
+    static int counter = 0;
+    ++counter;
+    char name[96];
+    snprintf(name, sizeof(name), "ddsconv_upscale_%lu_%d.png",
+             static_cast<unsigned long>(GetCurrentProcessId()), counter);
+    out.tempPath = JoinPath(tempLen > 0 ? std::string(tempDir) : std::string("."), name);
+
+    FILE* file = nullptr;
+#if defined(_MSC_VER)
+    if (fopen_s(&file, out.tempPath.c_str(), "wb") != 0) file = nullptr;
+#else
+    file = fopen(out.tempPath.c_str(), "wb");
+#endif
+    if (!file) {
+        out.error = "could not write a temporary upscaled image file";
+        out.tempPath.clear();
+        return false;
+    }
+    size_t written = fwrite(result.imageBytes.data(), 1, result.imageBytes.size(), file);
+    fclose(file);
+    if (written != result.imageBytes.size()) {
+        DeleteFileA(out.tempPath.c_str());
+        out.tempPath.clear();
+        out.error = "could not write the upscaled image file";
+        return false;
+    }
+
+    out.note = "Upscaled with Gemini (" + result.model + ")";
+    out.success = true;
+    return true;
+}
+
 std::string ReplaceNewlines(const std::string& text, const char* replacement)
 {
     std::string out;
@@ -223,7 +549,7 @@ std::string IntToStr(int value)
 }
 
 std::string BuildLogLine(const std::string& input, const std::string& output,
-                         const DdsConversionReport& report)
+                         const DdsConversionReport& report, const std::string& note = "")
 {
     if (!report.success) {
         return "FAIL " + GetFileNameOnly(input) + ": " + report.error + "\r\n";
@@ -235,6 +561,12 @@ std::string BuildLogLine(const std::string& input, const std::string& output,
         line += ", " + IntToStr(report.mipCount) + (report.mipCount == 1 ? " mip" : " mips");
     }
     line += "]\r\n";
+    if (!report.alphaMask.empty()) {
+        line += "       " + report.alphaMask + "\r\n";
+    }
+    if (!note.empty()) {
+        line += "       " + note + "\r\n";
+    }
     if (!report.repairs.empty()) {
         line += "       auto-repaired: " + ReplaceNewlines(report.repairs, "; ") + "\r\n";
     }
@@ -242,7 +574,7 @@ std::string BuildLogLine(const std::string& input, const std::string& output,
 }
 
 std::string BuildSingleSummary(const std::string& input, const std::string& output,
-                               const DdsConversionReport& report)
+                               const DdsConversionReport& report, const std::string& note = "")
 {
     if (!report.success) {
         return "Could not convert:\n" + input + "\n\nReason: " + report.error;
@@ -251,6 +583,8 @@ std::string BuildSingleSummary(const std::string& input, const std::string& outp
     text += "Output: " + report.outputFormat + ", " + IntToStr(report.width) + "x" + IntToStr(report.height);
     if (report.mipCount > 0) text += ", " + IntToStr(report.mipCount) + " mip levels";
     if (report.alpha) text += ", alpha channel";
+    if (!report.alphaMask.empty()) text += "\n\n" + report.alphaMask;
+    if (!note.empty()) text += "\n\n" + note;
     if (!report.repairs.empty()) {
         text += "\n\nAutomatic repairs:\n- " + ReplaceNewlines(report.repairs, "\n- ");
     }
@@ -431,6 +765,43 @@ void OnBrowseOutput(HWND hParent)
     }
 }
 
+void OnBrowseAlphaFile(HWND hParent)
+{
+    char fileBuf[MAX_PATH] = { 0 };
+    std::string current = GetWindowTextStr(g_hEditAlpha);
+    if (!current.empty() && current.size() < sizeof(fileBuf)) {
+        memcpy(fileBuf, current.c_str(), current.size() + 1);
+    }
+    OPENFILENAMEA ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hParent;
+    ofn.lpstrFilter =
+        "Alpha Mask (*.ddt;*.dds;*.tga;*.png;*.bmp;*.jpg;*.jpeg)\0*.ddt;*.dds;*.tga;*.png;*.bmp;*.jpg;*.jpeg\0"
+        "All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(fileBuf));
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (GetOpenFileNameA(&ofn)) {
+        SetWindowTextA(g_hEditAlpha, fileBuf);
+    }
+}
+
+void OnBrowseAlphaFolder(HWND hParent)
+{
+    char folderPath[MAX_PATH] = { 0 };
+    BROWSEINFOA bi{};
+    bi.hwndOwner = hParent;
+    bi.lpszTitle = "Select a folder with the original textures or alpha masks (same file names):";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderA(&bi);
+    if (!pidl) return;
+    bool gotPath = (SHGetPathFromIDListA(pidl, folderPath) != FALSE);
+    CoTaskMemFree(pidl);
+    if (gotPath && folderPath[0] != '\0') {
+        SetWindowTextA(g_hEditAlpha, folderPath);
+    }
+}
+
 void OnFormatChanged()
 {
     UpdateOutputForFormat();
@@ -450,6 +821,75 @@ void OnFormatChanged()
     }
 }
 
+// Converts one input with the current checkbox settings. Extra messages for
+// the log go to note.
+void ConvertOne(HWND hParent, const std::string& input, const std::string& output,
+                DdsOutputFormat requested, bool useMask, UpscaleChoice upscale,
+                const std::string& alphaSource, const std::string& apiKey,
+                const std::string& upscaylModel,
+                DdsConversionReport& report, std::string& note)
+{
+    report = DdsConversionReport();
+    note.clear();
+
+    DdsPreviewImage probe;
+    if (!DecodeDdsPreview(input.c_str(), &probe, nullptr)) {
+        // Let the converter report the exact reason.
+        ConvertDdsTexture(input.c_str(), output.c_str(), requested, &report, nullptr);
+        return;
+    }
+
+    // Decide the output format from the original input, not from the temporary
+    // upscaled PNG. A DDT input must still become TGA (not DDT) with Auto.
+    const DdsOutputFormat effective = ResolveDdsOutputFormat(input.c_str(), requested);
+    const bool upscaleThis = upscale != UpscaleChoice::None;
+    if (upscaleThis && upscale == UpscaleChoice::Gemini && apiKey.empty()) {
+        report.success = false;
+        report.error = "Upscale with Gemini is checked but no Gemini API key is entered";
+        return;
+    }
+    if (upscaleThis && upscale == UpscaleChoice::Upscayl && upscaylModel.empty()) {
+        std::string uerr;
+        report.success = false;
+        report.error = UpscaylAvailable(&uerr) ? "no Upscayl model is selected" : uerr;
+        return;
+    }
+
+    std::string maskFile;
+    std::string maskNote;
+    std::string maskError;
+    // An upscaled image comes back opaque, so it needs a mask even when the
+    // input image had transparency.
+    const bool inputHasAlpha = upscaleThis ? false : probe.alpha;
+    if (!ChooseAlphaMaskFor(input, useMask, alphaSource, inputHasAlpha, maskFile, maskNote, maskError)) {
+        report.success = false;
+        report.error = maskError;
+        return;
+    }
+
+    if (upscaleThis) {
+        UpscaleOutcome out;
+        bool upscaled = (upscale == UpscaleChoice::Gemini)
+            ? UpscaleWithGemini(hParent, input, probe, apiKey, out)
+            : UpscaleWithLocalAi(hParent, input, probe, upscaylModel, out);
+        if (!upscaled) {
+            report.success = false;
+            report.error = out.error;
+            return;
+        }
+        ConvertDdsTexture(out.tempPath.c_str(), output.c_str(), effective, &report,
+                          maskFile.empty() ? nullptr : maskFile.c_str());
+        DeleteFileA(out.tempPath.c_str());
+        note = out.note;
+        if (!maskNote.empty()) note += "; " + maskNote;
+        return;
+    }
+
+    ConvertDdsTexture(input.c_str(), output.c_str(), requested, &report,
+                      maskFile.empty() ? nullptr : maskFile.c_str());
+    note = maskNote;
+}
+
 void OnConvert(HWND hParent)
 {
     DdsOutputFormat requested = CurrentOutputFormat();
@@ -467,6 +907,22 @@ void OnConvert(HWND hParent)
         return;
     }
 
+    const bool useMask = GetCheck(hParent, IDC_CHK_ALPHA);
+    const UpscaleChoice upscale = GetUpscaleChoice(hParent);
+    std::string alphaSource = TrimStr(GetWindowTextStr(g_hEditAlpha));
+    std::string apiKey = TrimStr(GetWindowTextStr(g_hEditKey));
+    std::string upscaylModel;
+    if (upscale == UpscaleChoice::Gemini) {
+        if (!GeminiUpscaleAvailableCheck(hParent, apiKey)) return;
+    }
+    else {
+        if (!apiKey.empty()) SaveGeminiApiKey(apiKey);
+        if (upscale == UpscaleChoice::Upscayl) {
+            if (!UpscaylUpscaleAvailableCheck(hParent)) return;
+            upscaylModel = SelectedUpscaylModel();
+        }
+    }
+
     if (!g_batchMode && g_inputs.size() == 1) {
         const std::string& input = g_inputs[0];
         std::string output = outField;
@@ -474,16 +930,18 @@ void OnConvert(HWND hParent)
         UpdateWindow(hParent);
 
         DdsConversionReport report;
-        ConvertDdsTexture(input.c_str(), output.c_str(), requested, &report);
+        std::string note;
+        ConvertOne(hParent, input, output, requested, useMask, upscale, alphaSource, apiKey,
+                   upscaylModel, report, note);
 
-        SetWindowTextA(g_hEditLog, BuildLogLine(input, output, report).c_str());
+        SetWindowTextA(g_hEditLog, BuildLogLine(input, output, report, note).c_str());
         if (report.success) {
             SetWindowTextA(g_hLblStatus, "Conversion complete.");
         }
         else {
             SetWindowTextA(g_hLblStatus, "Conversion failed. See the log and error dialog.");
         }
-        std::string summary = BuildSingleSummary(input, output, report);
+        std::string summary = BuildSingleSummary(input, output, report, note);
         MessageBoxA(hParent, summary.c_str(),
                     report.success ? "Conversion Complete" : "Conversion Failed",
                     MB_ICONINFORMATION | MB_OK);
@@ -515,8 +973,10 @@ void OnConvert(HWND hParent)
         UpdateWindow(hParent);
 
         DdsConversionReport report;
-        ConvertDdsTexture(input.c_str(), output.c_str(), effective, &report);
-        log += BuildLogLine(input, output, report);
+        std::string note;
+        ConvertOne(hParent, input, output, effective, useMask, upscale, alphaSource, apiKey,
+                   upscaylModel, report, note);
+        log += BuildLogLine(input, output, report, note);
         if (report.success) {
             ++succeeded;
             if (report.repaired) ++repaired;
@@ -589,6 +1049,45 @@ void OnDropFiles(HWND hWnd, HDROP drop)
     ApplyInputSelection(files, droppedFolder || files.size() > 1, "");
 }
 
+void OnGetApiKey(HWND hParent)
+{
+    ShellExecuteA(nullptr, "open", "https://aistudio.google.com/apikey", nullptr, nullptr,
+                  SW_SHOWNORMAL);
+    MessageBoxA(hParent,
+        "Google AI Studio is open in your browser.\n\n"
+        "1. Sign in with your Google account.\n"
+        "2. Click Create API key (or Get API key).\n"
+        "3. Copy the key. It starts with AIza.\n"
+        "4. Paste it into the Gemini API key box.\n\n"
+        "DDSConv saves the key in gemini_key.txt next to DDSConv.exe.",
+        "Get a Gemini API Key", MB_ICONINFORMATION | MB_OK);
+}
+
+void OnGeminiHelp(HWND hParent)
+{
+    MessageBoxA(hParent,
+        "Gemini upscale setup:\n\n"
+        "1. Open https://aistudio.google.com/apikey (the Get API Key button opens it).\n"
+        "2. Sign in with a Google account and accept the terms.\n"
+        "3. Click Create API key. Google creates or picks a Google Cloud project for you.\n"
+        "   You do not need to make an app or enable extra permissions by hand.\n"
+        "4. Copy the key (it starts with AIza) and paste it into the Gemini API key box.\n"
+        "5. Tick Upscale images with Gemini and press Preview or Convert.\n\n"
+        "The key is stored in gemini_key.txt next to DDSConv.exe. Keep it private.\n"
+        "Gemini image output needs quota from a free or paid AI Studio project. If you get\n"
+        "a 429 or 403 error, check quota and billing in Google AI Studio.\n\n"
+        "Model: DDSConv tries gemini-2.5-flash-image, gemini-2.5-flash-image-preview,\n"
+        "gemini-3-pro-image and gemini-3-pro-image-preview. If one model is out of\n"
+        "quota, the next model is tried. The error message says which model failed.\n"
+        "Free API keys often have no quota for the Pro models. To use another model,\n"
+        "put its name in gemini_model.txt next to DDSConv.exe.\n\n"
+        "Prompt: DDSConv reads AGENTS.md next to DDSConv.exe. Edit or replace it to change\n"
+        "the upscale instructions. If the file is missing, the built-in prompt is used.\n\n"
+        "No Gemini quota? Tick the built-in AI (Upscayl) box instead. It upscales 4x\n"
+        "on your PC with no internet and no key.",
+        "Gemini Upscale Help", MB_ICONINFORMATION | MB_OK);
+}
+
 void OnAbout(HWND hParent)
 {
     MessageBoxA(hParent,
@@ -603,7 +1102,19 @@ void OnAbout(HWND hParent)
         "Inputs:  TGA, PNG, JPG/JPEG, BMP, DDT/DDS\n"
         "Outputs: DDT (DXT1 when opaque, DXT5 with alpha), TGA, PNG, BMP, JPEG\n"
         "Preview: click Preview to view the selected image or DDT texture. "
-        "Transparency is shown on a checkerboard.\n\n"
+        "Transparency is shown on a checkerboard.\n"
+        "Alpha Mask: tick the alpha mask checkbox to let DDSConv decide when a mask\n"
+        "is needed. If an editor or upscaler drops the alpha channel, set Mask File or\n"
+        "Mask Folder to the original DDT or image. Leave the field empty to use an\n"
+        "AlphaMasks folder next to the input or next to DDSConv.exe.\n"
+        "DDSConv applies its alpha to the upscaled image and resizes it to match.\n"
+        "Gemini Upscale: tick the box to upscale images before converting.\n"
+        "The prompt comes from AGENTS.md next to DDSConv.exe. A Gemini API key from\n"
+        "https://aistudio.google.com/apikey is required.\n"
+        "Built-in AI Upscale: tick the Upscayl box to upscale images 4x on your own PC.\n"
+        "It needs no internet and no key. The Upscayl folder next to DDSConv.exe holds\n"
+        "the engine and models. Credits: Upscayl (AGPL-3.0) and Real-ESRGAN (BSD-3).\n"
+        "Preview: click the image in the preview window to open it at full size.\n\n"
         "Automatic repair for DDT output:\n"
         "- Resizes images that are not a power of two to the nearest power of two.\n"
         "- Reduces images above 4096 pixels to 4096 pixels.\n"
@@ -613,7 +1124,9 @@ void OnAbout(HWND hParent)
         "- Re-encodes non-DXT1/5 DDS pixels into DXT1 or DXT5.\n"
         "- Drops an empty or solid alpha channel so the image stays visible.\n"
         "- If an editor exported a solid white color with the real texture in alpha,\n"
-        "  rebuilds the color from the alpha channel.\n\n"
+        "  rebuilds the color from the alpha channel.\n"
+        "- The preview window shows an orange warning banner when the image has\n"
+        "  no transparency, so lost alpha is easy to spot before converting.\n\n"
         "The conversion log lists every change the app made to each file.\n\n"
         "License: Freeware. No warranty, use at your own risk.",
         "About DDSConv", MB_ICONINFORMATION | MB_OK);
@@ -622,6 +1135,169 @@ void OnAbout(HWND hParent)
 void SetCtrlFont(HWND ctrl)
 {
     if (ctrl && g_hFont) SendMessageA(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(g_hFont), TRUE);
+}
+
+struct FullSizeState {
+    std::shared_ptr<std::vector<unsigned char>> bgra;
+    int width = 0;
+    int height = 0;
+    int scrollX = 0;
+    int scrollY = 0;
+};
+
+FullSizeState* FullSizeStateOf(HWND hWnd)
+{
+    return reinterpret_cast<FullSizeState*>(GetWindowLongPtrA(hWnd, GWLP_USERDATA));
+}
+
+void UpdateFullSizeScrollBars(HWND hWnd, FullSizeState* state)
+{
+    RECT rc;
+    GetClientRect(hWnd, &rc);
+    SCROLLINFO si{};
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    si.nMin = 0;
+    si.nMax = state->width > 0 ? state->width - 1 : 0;
+    si.nPage = static_cast<UINT>(rc.right > 0 ? rc.right : 1);
+    si.nPos = state->scrollX;
+    SetScrollInfo(hWnd, SB_HORZ, &si, TRUE);
+    si.nMax = state->height > 0 ? state->height - 1 : 0;
+    si.nPage = static_cast<UINT>(rc.bottom > 0 ? rc.bottom : 1);
+    si.nPos = state->scrollY;
+    SetScrollInfo(hWnd, SB_VERT, &si, TRUE);
+}
+
+LRESULT CALLBACK FullSizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hWnd, &ps);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        HBRUSH back = CreateSolidBrush(RGB(48, 48, 48));
+        FillRect(hdc, &rc, back);
+        DeleteObject(back);
+
+        FullSizeState* state = FullSizeStateOf(hWnd);
+        if (state && state->bgra && !state->bgra->empty()
+            && state->width > 0 && state->height > 0) {
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = state->width;
+            bmi.bmiHeader.biHeight = -state->height;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            SetDIBitsToDevice(hdc, -state->scrollX, -state->scrollY,
+                              static_cast<DWORD>(state->width), static_cast<DWORD>(state->height),
+                              0, 0, 0, static_cast<UINT>(state->height),
+                              state->bgra->data(), &bmi, DIB_RGB_COLORS);
+        }
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+
+    case WM_HSCROLL:
+    case WM_VSCROLL: {
+        FullSizeState* state = FullSizeStateOf(hWnd);
+        if (!state) return 0;
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+        int* pos = (msg == WM_HSCROLL) ? &state->scrollX : &state->scrollY;
+        const int page = (msg == WM_HSCROLL) ? rc.right : rc.bottom;
+        const int total = (msg == WM_HSCROLL) ? state->width : state->height;
+        const int old = *pos;
+        switch (LOWORD(wParam)) {
+        case SB_LINELEFT: *pos -= 32; break;
+        case SB_LINERIGHT: *pos += 32; break;
+        case SB_PAGELEFT: *pos -= page; break;
+        case SB_PAGERIGHT: *pos += page; break;
+        case SB_LEFT: *pos = 0; break;
+        case SB_RIGHT: *pos = total; break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION: {
+            SCROLLINFO si{};
+            si.cbSize = sizeof(si);
+            si.fMask = SIF_TRACKPOS;
+            if (GetScrollInfo(hWnd, msg == WM_HSCROLL ? SB_HORZ : SB_VERT, &si)) {
+                *pos = si.nTrackPos;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+        if (*pos > total - page) *pos = total - page;
+        if (*pos < 0) *pos = 0;
+        if (*pos != old) {
+            UpdateFullSizeScrollBars(hWnd, state);
+            InvalidateRect(hWnd, nullptr, TRUE);
+        }
+        return 0;
+    }
+
+    case WM_DESTROY: {
+        FullSizeState* state = FullSizeStateOf(hWnd);
+        if (state) {
+            delete state;
+            SetWindowLongPtrA(hWnd, GWLP_USERDATA, 0);
+        }
+        return 0;
+    }
+
+    default:
+        return DefWindowProcA(hWnd, msg, wParam, lParam);
+    }
+}
+
+void OpenFullSizeWindow(HWND owner, const std::shared_ptr<std::vector<unsigned char>>& bgra,
+                        int width, int height, const std::string& title)
+{
+    if (!bgra || bgra->empty() || width <= 0 || height <= 0) return;
+
+    RECT work = { 0, 0, 1024, 768 };
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    if (mon && GetMonitorInfoA(mon, &mi)) work = mi.rcWork;
+    const int workW = work.right - work.left;
+    const int workH = work.bottom - work.top;
+    int maxW = workW - 40;
+    if (maxW < 200) maxW = 200;
+    int maxH = workH - 80;
+    if (maxH < 200) maxH = 200;
+
+    const int clientW = (width < maxW) ? width : maxW;
+    const int clientH = (height < maxH) ? height : maxH;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    if (width > clientW) style |= WS_HSCROLL;
+    if (height > clientH) style |= WS_VSCROLL;
+    RECT rc = { 0, 0, clientW, clientH };
+    AdjustWindowRect(&rc, style, FALSE);
+    const int wndW = rc.right - rc.left;
+    const int wndH = rc.bottom - rc.top;
+    int x = work.left + (workW - wndW) / 2;
+    int y = work.top + (workH - wndH) / 2;
+    if (x < work.left) x = work.left;
+    if (y < work.top) y = work.top;
+
+    HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrA(owner, GWLP_HINSTANCE));
+    HWND hWnd = CreateWindowExA(WS_EX_CLIENTEDGE, kFullSizeClassName, title.c_str(), style,
+                                x, y, wndW, wndH, owner, nullptr, instance, nullptr);
+    if (!hWnd) return;
+    FullSizeState* state = new FullSizeState();
+    state->bgra = bgra;
+    state->width = width;
+    state->height = height;
+    SetWindowLongPtrA(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+    UpdateFullSizeScrollBars(hWnd, state);
+    ShowWindow(hWnd, SW_SHOW);
+    SetForegroundWindow(hWnd);
 }
 
 PreviewState* PreviewStateOf(HWND hWnd)
@@ -657,10 +1333,39 @@ LRESULT CALLBACK PreviewWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         DeleteObject(back);
 
         PreviewState* state = PreviewStateOf(hWnd);
-        if (state && state->width > 0 && state->height > 0 && !state->bgra.empty()) {
+
+        int topOffset = 0;
+        if (state && !state->warning.empty()) {
+            RECT textRc = rc;
+            textRc.left += 12;
+            textRc.right -= 12;
+            textRc.top = 8;
+            textRc.bottom = rc.bottom;
+            HFONT oldFont = static_cast<HFONT>(SelectObject(hdc, g_hFont));
+            DrawTextA(hdc, state->warning.c_str(), -1, &textRc,
+                      DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+            int bannerH = (textRc.bottom - textRc.top) + 16;
+            if (bannerH < 34) bannerH = 34;
+            RECT banner = { 0, 0, rc.right, bannerH };
+            HBRUSH warnBrush = CreateSolidBrush(RGB(178, 88, 0));
+            FillRect(hdc, &banner, warnBrush);
+            DeleteObject(warnBrush);
+            textRc.left = 12;
+            textRc.right = rc.right - 12;
+            textRc.top = 8;
+            textRc.bottom = bannerH - 8;
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(255, 255, 255));
+            DrawTextA(hdc, state->warning.c_str(), -1, &textRc,
+                      DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(hdc, oldFont);
+            topOffset = bannerH;
+        }
+
+        if (state && state->width > 0 && state->height > 0 && state->bgra && !state->bgra->empty()) {
             const int margin = 10;
             int availW = rc.right - rc.left - margin * 2;
-            int availH = rc.bottom - rc.top - margin * 2;
+            int availH = rc.bottom - rc.top - topOffset - margin * 2;
             if (availW > 0 && availH > 0) {
                 double scaleX = static_cast<double>(availW) / state->width;
                 double scaleY = static_cast<double>(availH) / state->height;
@@ -670,7 +1375,7 @@ LRESULT CALLBACK PreviewWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (drawW < 1) drawW = 1;
                 if (drawH < 1) drawH = 1;
                 int drawX = (rc.right - rc.left - drawW) / 2;
-                int drawY = (rc.bottom - rc.top - drawH) / 2;
+                int drawY = topOffset + (rc.bottom - rc.top - topOffset - drawH) / 2;
 
                 BITMAPINFO bmi{};
                 bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -683,10 +1388,20 @@ LRESULT CALLBACK PreviewWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SetStretchBltMode(hdc, HALFTONE);
                 SetBrushOrgEx(hdc, 0, 0, nullptr);
                 StretchDIBits(hdc, drawX, drawY, drawW, drawH, 0, 0, state->width, state->height,
-                              state->bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                              state->bgra->data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
             }
         }
         EndPaint(hWnd, &ps);
+        return 0;
+    }
+
+    case WM_LBUTTONUP: {
+        PreviewState* state = PreviewStateOf(hWnd);
+        if (state && state->bgra && !state->bgra->empty() && state->width > 0 && state->height > 0) {
+            std::string title = "Full Size - " + state->title + " (" + IntToStr(state->width)
+                + "x" + IntToStr(state->height) + ")";
+            OpenFullSizeWindow(hWnd, state->bgra, state->width, state->height, title);
+        }
         return 0;
     }
 
@@ -719,8 +1434,28 @@ void OnPreview(HWND hParent)
     SetWindowTextA(g_hLblStatus, ("Loading preview of " + GetFileNameOnly(input) + "...").c_str());
     UpdateWindow(hParent);
 
-    DdsPreviewImage image;
-    if (!DecodeDdsPreview(input.c_str(), &image)) {
+    const bool useMask = GetCheck(hParent, IDC_CHK_ALPHA);
+    const UpscaleChoice upscale = GetUpscaleChoice(hParent);
+    const bool useUpscale = upscale != UpscaleChoice::None;
+    std::string alphaSource = TrimStr(GetWindowTextStr(g_hEditAlpha));
+    std::string apiKey;
+    std::string upscaylModel;
+    if (upscale == UpscaleChoice::Gemini) {
+        if (!GeminiUpscaleAvailableCheck(hParent, apiKey)) {
+            SetWindowTextA(g_hLblStatus, "Preview cancelled: no Gemini API key.");
+            return;
+        }
+    }
+    else if (upscale == UpscaleChoice::Upscayl) {
+        if (!UpscaylUpscaleAvailableCheck(hParent)) {
+            SetWindowTextA(g_hLblStatus, "Preview cancelled: built-in AI upscaler not available.");
+            return;
+        }
+        upscaylModel = SelectedUpscaylModel();
+    }
+
+    DdsPreviewImage probe;
+    if (!DecodeDdsPreview(input.c_str(), &probe, nullptr)) {
         SetWindowTextA(g_hLblStatus, "Preview failed.");
         std::string text = "Could not make a preview of:\n" + input
             + "\n\nThe file is not a readable image or DXT/DDT texture.";
@@ -728,10 +1463,72 @@ void OnPreview(HWND hParent)
         return;
     }
 
+    std::string maskFile;
+    std::string maskNote;
+    std::string maskError;
+    // An upscaled image comes back opaque, so it needs a mask even when the
+    // input image had transparency.
+    const bool inputHasAlpha = useUpscale ? false : probe.alpha;
+    if (!ChooseAlphaMaskFor(input, useMask, alphaSource, inputHasAlpha, maskFile, maskNote, maskError)) {
+        SetWindowTextA(g_hLblStatus, "Preview failed.");
+        MessageBoxA(hParent, ("Could not find the alpha mask:\n" + maskError).c_str(),
+                    "Alpha Mask", MB_ICONWARNING | MB_OK);
+        return;
+    }
+
+    DdsPreviewImage image;
+    if (useUpscale) {
+        UpscaleOutcome out;
+        bool ok = (upscale == UpscaleChoice::Gemini)
+            ? UpscaleWithGemini(hParent, input, probe, apiKey, out)
+            : UpscaleWithLocalAi(hParent, input, probe, upscaylModel, out);
+        const char* tool = (upscale == UpscaleChoice::Gemini) ? "Gemini" : "built-in AI";
+        if (!ok) {
+            SetWindowTextA(g_hLblStatus, (std::string("Preview failed: ") + tool + " upscale failed.").c_str());
+            MessageBoxA(hParent, (std::string(tool) + " upscale failed:\n\n" + out.error).c_str(),
+                        "Upscale Failed", MB_ICONWARNING | MB_OK);
+            return;
+        }
+        bool decoded = DecodeDdsPreview(out.tempPath.c_str(), &image,
+                                        maskFile.empty() ? nullptr : maskFile.c_str());
+        DeleteFileA(out.tempPath.c_str());
+        if (!decoded) {
+            SetWindowTextA(g_hLblStatus, "Preview failed.");
+            MessageBoxA(hParent, (std::string(tool) + " returned an image that could not be read.").c_str(),
+                        "Preview Failed", MB_ICONWARNING | MB_OK);
+            return;
+        }
+        image.sourceFormat = (upscale == UpscaleChoice::Gemini) ? "Gemini upscale" : "Upscayl upscale";
+    }
+    else if (!maskFile.empty()) {
+        if (!DecodeDdsPreview(input.c_str(), &image, maskFile.c_str())) {
+            SetWindowTextA(g_hLblStatus, "Preview failed.");
+            MessageBoxA(hParent, "The preview could not be decoded with the alpha mask.",
+                        "Preview Failed", MB_ICONWARNING | MB_OK);
+            return;
+        }
+    }
+    else {
+        image = probe;
+    }
+
     PreviewState* state = new PreviewState();
     state->width = image.width;
     state->height = image.height;
-    state->bgra.resize(static_cast<size_t>(image.width) * static_cast<size_t>(image.height) * 4);
+    state->title = GetFileNameOnly(input);
+    if (!image.alpha) {
+        if (image.alphaMask.empty()) {
+            state->warning = "WARNING: No transparency in this image. The output DDT will be DXT1 (opaque). "
+                "If alpha was lost (for example after upscaling), set an Alpha Mask from the original texture.";
+        }
+        else {
+            state->warning = "WARNING: No transparency after applying the alpha mask. "
+                "Check that the mask texture has transparent pixels. The output DDT will be DXT1 (opaque).";
+        }
+    }
+    state->bgra = std::make_shared<std::vector<unsigned char>>(
+        static_cast<size_t>(image.width) * static_cast<size_t>(image.height) * 4);
+    std::vector<unsigned char>& bgra = *state->bgra;
 
     int tile = 8;
     int longest = (image.width > image.height) ? image.width : image.height;
@@ -751,10 +1548,10 @@ void OnPreview(HWND hParent)
                 g = static_cast<unsigned char>((g * a + backV * (255 - a) + 127) / 255);
                 b = static_cast<unsigned char>((b * a + backV * (255 - a) + 127) / 255);
             }
-            state->bgra[src + 0] = b;
-            state->bgra[src + 1] = g;
-            state->bgra[src + 2] = r;
-            state->bgra[src + 3] = 255;
+            bgra[src + 0] = b;
+            bgra[src + 1] = g;
+            bgra[src + 2] = r;
+            bgra[src + 3] = 255;
         }
     }
 
@@ -786,6 +1583,8 @@ void OnPreview(HWND hParent)
     std::string caption = "Preview - " + GetFileNameOnly(input) + " ("
         + IntToStr(image.width) + "x" + IntToStr(image.height) + ", " + image.sourceFormat;
     if (image.alpha) caption += ", transparency on checkerboard";
+    else caption += ", WARNING: no transparency";
+    if (!image.alphaMask.empty()) caption += ", " + image.alphaMask;
     if (g_batchMode && g_inputs.size() > 1) caption += "; first of " + IntToStr(static_cast<int>(g_inputs.size())) + " files";
     caption += ")";
     SetWindowTextA(previewHwnd, caption.c_str());
@@ -794,6 +1593,9 @@ void OnPreview(HWND hParent)
 
     std::string status = "Preview: " + GetFileNameOnly(input) + " (" + IntToStr(image.width) + "x"
         + IntToStr(image.height) + ", " + image.sourceFormat + ")";
+    if (!image.alphaMask.empty()) status += " - " + image.alphaMask;
+    if (!image.alpha) status += " - WARNING: no transparency";
+    if (!maskNote.empty()) status += " - " + maskNote;
     if (!image.repairs.empty()) status += " - " + ReplaceNewlines(image.repairs, "; ");
     SetWindowTextA(g_hLblStatus, status.c_str());
 }
@@ -841,24 +1643,66 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             "Images that break the DXT or Startopia rules are resized and fixed automatically, not rejected.",
             WS_CHILD | WS_VISIBLE, 30, 175, 620, 18, hWnd, nullptr, nullptr, nullptr);
 
+        HWND hAlphaGroup = CreateWindowA("BUTTON", "Alpha Mask", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+            16, 204, 648, 90, hWnd, nullptr, nullptr, nullptr);
+        g_hChkAlpha = CreateWindowA("BUTTON", "Auto-apply an alpha mask when the image has no transparency",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            30, 222, 620, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_ALPHA)), nullptr, nullptr);
+        SendMessageA(g_hChkAlpha, BM_SETCHECK, BST_CHECKED, 0);
+        g_hEditAlpha = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            30, 244, 420, 24, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_ALPHA)), nullptr, nullptr);
+        HWND hBtnAlphaFile = CreateWindowA("BUTTON", "Mask File...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            456, 243, 88, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ALPHA_FILE)), nullptr, nullptr);
+        HWND hBtnAlphaFolder = CreateWindowA("BUTTON", "Mask Folder...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            550, 243, 100, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ALPHA_FOLDER)), nullptr, nullptr);
+        HWND hAlphaHint = CreateWindowA("STATIC",
+            "Mask file or folder. Leave empty to look in an AlphaMasks folder next to the input or DDSConv.exe.",
+            WS_CHILD | WS_VISIBLE, 30, 272, 620, 16, hWnd, nullptr, nullptr, nullptr);
+
+        HWND hUpscaleGroup = CreateWindowA("BUTTON", "AI Upscale", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+            16, 300, 648, 112, hWnd, nullptr, nullptr, nullptr);
+        g_hChkUpscayl = CreateWindowA("BUTTON", "Upscale images with the built-in AI (Upscayl, 4x, works offline)",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            30, 318, 415, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_UPSCAYL)), nullptr, nullptr);
+        HWND hLblModel = CreateWindowA("STATIC", "Model:", WS_CHILD | WS_VISIBLE,
+            452, 322, 46, 18, hWnd, nullptr, nullptr, nullptr);
+        g_hComboUpscayl = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+            500, 316, 150, 150, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_COMBO_UPSCAYL)), nullptr, nullptr);
+        g_hChkUpscale = CreateWindowA("BUTTON", "Upscale images with Gemini (cloud AI, needs an API key)",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            30, 340, 620, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_UPSCALE)), nullptr, nullptr);
+        HWND hLblKey = CreateWindowA("STATIC", "Gemini API key:", WS_CHILD | WS_VISIBLE,
+            30, 366, 90, 18, hWnd, nullptr, nullptr, nullptr);
+        g_hEditKey = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD,
+            122, 362, 318, 24, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_KEY)), nullptr, nullptr);
+        HWND hBtnGetKey = CreateWindowA("BUTTON", "Get API Key...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            448, 361, 100, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_GETKEY)), nullptr, nullptr);
+        HWND hBtnKeyHelp = CreateWindowA("BUTTON", "Help...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            554, 361, 96, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_KEYHELP)), nullptr, nullptr);
+        HWND hUpscaleHint = CreateWindowA("STATIC",
+            "Built-in AI uses the Upscayl folder next to DDSConv.exe. Gemini reads AGENTS.md and needs an API key.",
+            WS_CHILD | WS_VISIBLE, 30, 388, 620, 16, hWnd, nullptr, nullptr, nullptr);
+
         HWND hLblLog = CreateWindowA("STATIC", "Conversion log:", WS_CHILD | WS_VISIBLE,
-            16, 206, 300, 20, hWnd, nullptr, nullptr, nullptr);
+            16, 418, 300, 20, hWnd, nullptr, nullptr, nullptr);
         g_hEditLog = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | ES_NOHIDESEL,
-            16, 226, 648, 188, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_LOG)), nullptr, nullptr);
+            16, 436, 648, 122, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_LOG)), nullptr, nullptr);
         g_hLblStatus = CreateWindowA("STATIC",
             "Ready. Select files or a folder, or drop them onto this window.",
             WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
-            16, 422, 648, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LBL_STATUS)), nullptr, nullptr);
+            16, 564, 648, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LBL_STATUS)), nullptr, nullptr);
 
         HWND hBtnPreview = CreateWindowA("BUTTON", "Preview", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            16, 450, 96, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_PREVIEW)), nullptr, nullptr);
+            16, 588, 96, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_PREVIEW)), nullptr, nullptr);
         HWND hBtnConvert = CreateWindowA("BUTTON", "Convert", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-            432, 450, 96, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CONVERT)), nullptr, nullptr);
+            432, 588, 96, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CONVERT)), nullptr, nullptr);
         HWND hBtnAbout = CreateWindowA("BUTTON", "About", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            536, 450, 68, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ABOUT)), nullptr, nullptr);
+            536, 588, 68, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ABOUT)), nullptr, nullptr);
         HWND hBtnExit = CreateWindowA("BUTTON", "Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            612, 450, 52, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_EXIT)), nullptr, nullptr);
+            612, 588, 52, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_EXIT)), nullptr, nullptr);
 
         SetCtrlFont(hLblIn);
         SetCtrlFont(g_hEditInput);
@@ -871,6 +1715,22 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         SetCtrlFont(hLblFormat);
         SetCtrlFont(g_hComboFormat);
         SetCtrlFont(hHint);
+        SetCtrlFont(hAlphaGroup);
+        SetCtrlFont(g_hChkAlpha);
+        SetCtrlFont(g_hEditAlpha);
+        SetCtrlFont(hBtnAlphaFile);
+        SetCtrlFont(hBtnAlphaFolder);
+        SetCtrlFont(hAlphaHint);
+        SetCtrlFont(hUpscaleGroup);
+        SetCtrlFont(g_hChkUpscayl);
+        SetCtrlFont(hLblModel);
+        SetCtrlFont(g_hComboUpscayl);
+        SetCtrlFont(g_hChkUpscale);
+        SetCtrlFont(hLblKey);
+        SetCtrlFont(g_hEditKey);
+        SetCtrlFont(hBtnGetKey);
+        SetCtrlFont(hBtnKeyHelp);
+        SetCtrlFont(hUpscaleHint);
         SetCtrlFont(hLblLog);
         SetCtrlFont(g_hEditLog);
         SetCtrlFont(g_hLblStatus);
@@ -878,6 +1738,20 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         SetCtrlFont(hBtnConvert);
         SetCtrlFont(hBtnAbout);
         SetCtrlFont(hBtnExit);
+
+        g_upscaylModels = ListUpscaylModels();
+        for (size_t i = 0; i < g_upscaylModels.size(); ++i) {
+            SendMessageA(g_hComboUpscayl, CB_ADDSTRING, 0,
+                        reinterpret_cast<LPARAM>(g_upscaylModels[i].label.c_str()));
+        }
+        if (!g_upscaylModels.empty()) {
+            SendMessageA(g_hComboUpscayl, CB_SETCURSEL, 0, 0);
+        }
+
+        std::string savedKey = LoadGeminiApiKey();
+        if (!savedKey.empty()) {
+            SetWindowTextA(g_hEditKey, savedKey.c_str());
+        }
 
         DragAcceptFiles(hWnd, TRUE);
         break;
@@ -894,11 +1768,23 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         else if (id == IDC_BTN_OUT) {
             OnBrowseOutput(hWnd);
         }
+        else if (id == IDC_BTN_ALPHA_FILE) {
+            OnBrowseAlphaFile(hWnd);
+        }
+        else if (id == IDC_BTN_ALPHA_FOLDER) {
+            OnBrowseAlphaFolder(hWnd);
+        }
         else if (id == IDC_BTN_PREVIEW) {
             OnPreview(hWnd);
         }
         else if (id == IDC_BTN_CONVERT) {
             OnConvert(hWnd);
+        }
+        else if (id == IDC_BTN_GETKEY) {
+            OnGetApiKey(hWnd);
+        }
+        else if (id == IDC_BTN_KEYHELP) {
+            OnGeminiHelp(hWnd);
         }
         else if (id == IDC_BTN_ABOUT) {
             OnAbout(hWnd);
@@ -908,6 +1794,16 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         else if (id == IDC_COMBO_FORMAT && HIWORD(wParam) == CBN_SELCHANGE) {
             OnFormatChanged();
+        }
+        else if (id == IDC_CHK_UPSCAYL && HIWORD(wParam) == BN_CLICKED) {
+            if (GetCheck(hWnd, IDC_CHK_UPSCAYL)) {
+                CheckDlgButton(hWnd, IDC_CHK_UPSCALE, BST_UNCHECKED);
+            }
+        }
+        else if (id == IDC_CHK_UPSCALE && HIWORD(wParam) == BN_CLICKED) {
+            if (GetCheck(hWnd, IDC_CHK_UPSCALE)) {
+                CheckDlgButton(hWnd, IDC_CHK_UPSCAYL, BST_UNCHECKED);
+            }
         }
         break;
     }
@@ -961,13 +1857,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     previewClass.hIcon = wc.hIcon;
     previewClass.hIconSm = wc.hIconSm;
 
-    if (!RegisterClassExA(&wc) || !RegisterClassExA(&previewClass)) {
+    WNDCLASSEXA fullSizeClass{};
+    fullSizeClass.cbSize = sizeof(fullSizeClass);
+    fullSizeClass.lpfnWndProc = FullSizeWndProc;
+    fullSizeClass.hInstance = hInstance;
+    fullSizeClass.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+    fullSizeClass.hbrBackground = nullptr;
+    fullSizeClass.lpszClassName = kFullSizeClassName;
+    fullSizeClass.hIcon = wc.hIcon;
+    fullSizeClass.hIconSm = wc.hIconSm;
+
+    if (!RegisterClassExA(&wc) || !RegisterClassExA(&previewClass) || !RegisterClassExA(&fullSizeClass)) {
         CoUninitialize();
         return 1;
     }
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc = { 0, 0, 680, 496 };
+    RECT rc = { 0, 0, 680, 646 };
     AdjustWindowRect(&rc, style, FALSE);
 
     HWND hWnd = CreateWindowExA(

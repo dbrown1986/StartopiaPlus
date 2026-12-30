@@ -33,6 +33,7 @@ struct DdsConversionReport {
     bool alpha = false;
     std::string sourceFormat;
     std::string outputFormat;
+    std::string alphaMask; // Filled when an alpha mask was applied
     std::string repairs;   // One repair per line, in the order applied
     std::string error;
 };
@@ -46,12 +47,15 @@ struct DdsPreviewImage {
     bool alpha = false;
     std::string sourceFormat;
     std::string repairs;   // One repair per line
+    std::string alphaMask; // Filled when an alpha mask was applied
     std::vector<unsigned char> rgba;
 };
 
 // Decodes an image or DDT/DDS texture for display. Returns false when the file
-// cannot be read or the format is not supported.
-bool DecodeDdsPreview(const char* sourcePath, DdsPreviewImage* image);
+// cannot be read or the format is not supported. When alphaMaskPath is set,
+// the alpha of that image or texture is applied first.
+bool DecodeDdsPreview(const char* sourcePath, DdsPreviewImage* image,
+                      const char* alphaMaskPath = nullptr);
 
 // Returns true when the file starts with the "DDS " magic used by DDT files.
 bool IsDdtFile(const char* sourcePath);
@@ -68,6 +72,10 @@ const char* DdsOutputFormatName(DdsOutputFormat format);
 // Converts sourcePath to destPath. On DDT output, any mismatch with the DXT
 // and Startopia rules is repaired automatically (resize to the nearest power
 // of two, limit to 4096 pixels, pad to 4x4, choose DXT1/DXT5, build all mip
-// levels, rebuild non-DXT pixels). On failure, report->error says why.
+// levels, rebuild non-DXT pixels). When alphaMaskPath is set, the alpha
+// channel (or luminance for an opaque image mask) of that file is applied to
+// the source image before conversion, so an upscaler that dropped alpha does
+// not make the texture opaque. On failure, report->error says why.
 bool ConvertDdsTexture(const char* sourcePath, const char* destPath,
-                       DdsOutputFormat requestedFormat, DdsConversionReport* report);
+                       DdsOutputFormat requestedFormat, DdsConversionReport* report,
+                       const char* alphaMaskPath = nullptr);
