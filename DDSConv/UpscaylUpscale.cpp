@@ -1,6 +1,9 @@
-// UpscaylUpscale.cpp - runs the bundled Upscayl upscaler (upscayl-bin.exe).
-// The engine is a separate program started with CreateProcess; it writes a PNG
-// that DDSConv then reads back. See https://github.com/upscayl/upscayl and
+// UpscaylUpscale.cpp - runs the Upscayl upscaler (upscayl-bin.exe).
+// The engine, vcomp140.dll and the models are embedded in DDSConv.exe as
+// resources (see DDSConv.rc). On first use they are unpacked to
+// %LOCALAPPDATA%\DDSConv\Upscayl (or %TEMP%\DDSConv\Upscayl). The engine is a
+// separate 64-bit program started with CreateProcess; it writes a PNG that
+// DDSConv then reads back. See https://github.com/upscayl/upscayl and
 // https://github.com/upscayl/upscayl-ncnn.
 
 #undef UNICODE
@@ -19,9 +22,21 @@
 #include <string>
 #include <vector>
 
+#include "UpscaylResources.h"
 #include "UpscaylUpscale.h"
 
 namespace {
+
+struct EmbeddedModel {
+    int paramRes;
+    int binRes;
+    const char* id;
+};
+
+const EmbeddedModel kEmbeddedModels[] = {
+    { IDR_UPSCAYL_STANDARD_PARAM, IDR_UPSCAYL_STANDARD_BIN, "upscayl-standard-4x" },
+    { IDR_UPSCAYL_DIGITALART_PARAM, IDR_UPSCAYL_DIGITALART_BIN, "digital-art-4x" },
+};
 
 std::string ExeFolder()
 {
@@ -45,6 +60,120 @@ bool DirExists(const std::string& path)
     if (path.empty()) return false;
     DWORD attr = GetFileAttributesA(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool HasEmbeddedUpscayl()
+{
+    return FindResourceA(nullptr, MAKEINTRESOURCEA(IDR_UPSCAYL_ENGINE), RT_RCDATA) != nullptr;
+}
+
+std::string EmbeddedCacheFolder()
+{
+    char path[MAX_PATH] = { 0 };
+    std::string base;
+    DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", path, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        base.assign(path, len);
+    }
+    else {
+        len = GetTempPathA(MAX_PATH, path);
+        if (len > 0 && len < MAX_PATH) base.assign(path, len);
+    }
+    while (!base.empty() && (base[base.size() - 1] == '\\' || base[base.size() - 1] == '/')) {
+        base.erase(base.size() - 1);
+    }
+    return base.empty() ? std::string() : base + "\\DDSConv\\Upscayl";
+}
+
+bool ExtractOne(int resId, const std::string& dest, std::string* error)
+{
+    HRSRC res = FindResourceA(nullptr, MAKEINTRESOURCEA(resId), RT_RCDATA);
+    if (!res) {
+        if (error) *error = "The built-in Upscayl files are missing from DDSConv.exe.";
+        return false;
+    }
+    DWORD size = SizeofResource(nullptr, res);
+    if (size == 0) {
+        if (error) *error = "A built-in Upscayl file is empty in DDSConv.exe.";
+        return false;
+    }
+
+    // Keep an existing file when its size matches the embedded data.
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (GetFileAttributesExA(dest.c_str(), GetFileExInfoStandard, &info)
+            && info.nFileSizeHigh == 0 && info.nFileSizeLow == size) {
+        return true;
+    }
+
+    HGLOBAL loaded = LoadResource(nullptr, res);
+    const void* data = loaded ? LockResource(loaded) : nullptr;
+    if (!data) {
+        if (error) *error = "Could not read a built-in Upscayl file from DDSConv.exe.";
+        return false;
+    }
+
+    std::string part = dest + ".part";
+    HANDLE file = CreateFileA(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (error) {
+            *error = "Could not write the built-in Upscayl files to:\n" + dest
+                + "\n\nCheck that the folder can be written to.";
+        }
+        return false;
+    }
+
+    const char* bytes = static_cast<const char*>(data);
+    DWORD left = size;
+    bool ok = true;
+    while (left > 0) {
+        DWORD chunk = left > (1u << 24) ? (1u << 24) : left;
+        DWORD written = 0;
+        if (!WriteFile(file, bytes, chunk, &written, nullptr) || written != chunk) {
+            ok = false;
+            break;
+        }
+        bytes += written;
+        left -= written;
+    }
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileA(part.c_str());
+        if (error) *error = "Could not write the built-in Upscayl files to:\n" + dest;
+        return false;
+    }
+    if (!MoveFileExA(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DWORD code = GetLastError();
+        DeleteFileA(part.c_str());
+        if (error) {
+            *error = "Could not install the built-in Upscayl files to:\n" + dest
+                + "\n\nError " + std::to_string(code) + ".";
+        }
+        return false;
+    }
+    return true;
+}
+
+bool EnsureEmbeddedUpscayl(std::string* error)
+{
+    std::string root = EmbeddedCacheFolder();
+    if (root.empty()) {
+        if (error) *error = "Could not find a folder to unpack the built-in Upscayl files.";
+        return false;
+    }
+    std::string models = root + "\\models";
+    CreateDirectoryA((root + "\\..").c_str(), nullptr);
+    CreateDirectoryA(root.c_str(), nullptr);
+    CreateDirectoryA(models.c_str(), nullptr);
+
+    if (!ExtractOne(IDR_UPSCAYL_ENGINE, root + "\\upscayl-bin.exe", error)) return false;
+    if (!ExtractOne(IDR_UPSCAYL_VCOMP, root + "\\vcomp140.dll", error)) return false;
+    for (size_t i = 0; i < sizeof(kEmbeddedModels) / sizeof(kEmbeddedModels[0]); ++i) {
+        std::string base = models + "\\" + kEmbeddedModels[i].id;
+        if (!ExtractOne(kEmbeddedModels[i].paramRes, base + ".param", error)) return false;
+        if (!ExtractOne(kEmbeddedModels[i].binRes, base + ".bin", error)) return false;
+    }
+    return true;
 }
 
 std::string EnginePath() { return UpscaylFolder() + "\\upscayl-bin.exe"; }
@@ -75,6 +204,16 @@ int ModelRank(const std::string& id)
     if (id == "digital-art-4x") return 2;
     if (id == "upscayl-lite-4x") return 3;
     return 4;
+}
+
+void SortModels(std::vector<UpscaylModel>& models)
+{
+    std::sort(models.begin(), models.end(), [](const UpscaylModel& a, const UpscaylModel& b) {
+        int ra = ModelRank(a.id);
+        int rb = ModelRank(b.id);
+        if (ra != rb) return ra < rb;
+        return a.id < b.id;
+    });
 }
 
 std::string QuoteArg(const std::string& text)
@@ -131,6 +270,7 @@ std::string TrimText(const std::string& text)
 
 std::string UpscaylFolder()
 {
+    if (HasEmbeddedUpscayl()) return EmbeddedCacheFolder();
     std::string dir = ExeFolder();
     return dir.empty() ? std::string() : dir + "\\Upscayl";
 }
@@ -138,6 +278,17 @@ std::string UpscaylFolder()
 std::vector<UpscaylModel> ListUpscaylModels()
 {
     std::vector<UpscaylModel> models;
+    if (HasEmbeddedUpscayl()) {
+        for (size_t i = 0; i < sizeof(kEmbeddedModels) / sizeof(kEmbeddedModels[0]); ++i) {
+            UpscaylModel model;
+            model.id = kEmbeddedModels[i].id;
+            model.label = ModelLabel(model.id);
+            models.push_back(model);
+        }
+        SortModels(models);
+        return models;
+    }
+
     std::string folder = ModelsFolder();
     if (!DirExists(folder)) return models;
 
@@ -160,37 +311,42 @@ std::vector<UpscaylModel> ListUpscaylModels()
     } while (FindNextFileA(find, &data));
     FindClose(find);
 
-    std::sort(models.begin(), models.end(), [](const UpscaylModel& a, const UpscaylModel& b) {
-        int ra = ModelRank(a.id);
-        int rb = ModelRank(b.id);
-        if (ra != rb) return ra < rb;
-        return a.id < b.id;
-    });
+    SortModels(models);
     return models;
 }
 
 bool UpscaylAvailable(std::string* error)
 {
+    if (HasEmbeddedUpscayl()) {
+        if (!EnsureEmbeddedUpscayl(error)) return false;
+        if (!FileExists(EnginePath())) {
+            if (error) {
+                *error = "The built-in Upscayl engine could not be unpacked to:\n"
+                    + UpscaylFolder();
+            }
+            return false;
+        }
+        return true;
+    }
+
     std::string folder = UpscaylFolder();
     if (folder.empty() || !DirExists(folder)) {
         if (error) {
-            *error = "The Upscayl folder was not found next to DDSConv.exe. "
-                "Keep the Upscayl folder from the zip next to DDSConv.exe.";
+            *error = "The built-in Upscayl files are missing from this DDSConv.exe, "
+                "and no Upscayl folder was found next to it.";
         }
         return false;
     }
     if (!FileExists(EnginePath())) {
         if (error) {
-            *error = "The Upscayl engine (upscayl-bin.exe) is missing from:\n" + folder
-                + "\n\nCopy the Upscayl folder from the zip next to DDSConv.exe.";
+            *error = "The Upscayl engine (upscayl-bin.exe) is missing from:\n" + folder;
         }
         return false;
     }
     if (ListUpscaylModels().empty()) {
         if (error) {
             *error = "No Upscayl models (.param and .bin files) were found in:\n"
-                + ModelsFolder()
-                + "\n\nCopy the Upscayl folder from the zip next to DDSConv.exe.";
+                + ModelsFolder();
         }
         return false;
     }

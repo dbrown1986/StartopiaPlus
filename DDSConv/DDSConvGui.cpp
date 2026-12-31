@@ -1112,8 +1112,9 @@ void OnAbout(HWND hParent)
         "The prompt comes from AGENTS.md next to DDSConv.exe. A Gemini API key from\n"
         "https://aistudio.google.com/apikey is required.\n"
         "Built-in AI Upscale: tick the Upscayl box to upscale images 4x on your own PC.\n"
-        "It needs no internet and no key. The Upscayl folder next to DDSConv.exe holds\n"
-        "the engine and models. Credits: Upscayl (AGPL-3.0) and Real-ESRGAN (BSD-3).\n"
+        "It needs no internet and no key. The engine and models are built into\n"
+        "DDSConv.exe. The first use unpacks them to your local app data folder.\n"
+        "Credits: Upscayl (AGPL-3.0) and Real-ESRGAN (BSD-3).\n"
         "Preview: click the image in the preview window to open it at full size.\n\n"
         "Automatic repair for DDT output:\n"
         "- Resizes images that are not a power of two to the nearest power of two.\n"
@@ -1682,7 +1683,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         HWND hBtnKeyHelp = CreateWindowA("BUTTON", "Help...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             554, 361, 96, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_KEYHELP)), nullptr, nullptr);
         HWND hUpscaleHint = CreateWindowA("STATIC",
-            "Built-in AI uses the Upscayl folder next to DDSConv.exe. Gemini reads AGENTS.md and needs an API key.",
+            "Built-in AI is part of DDSConv.exe (unpacks on first use). Gemini reads AGENTS.md and needs an API key.",
             WS_CHILD | WS_VISIBLE, 30, 388, 620, 16, hWnd, nullptr, nullptr, nullptr);
 
         HWND hLblLog = CreateWindowA("STATIC", "Conversion log:", WS_CHILD | WS_VISIBLE,

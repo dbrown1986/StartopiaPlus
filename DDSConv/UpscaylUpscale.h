@@ -4,23 +4,26 @@
 #include <vector>
 
 // UpscaylUpscale: runs the Upscayl ncnn-Vulkan upscaler (upscayl-bin.exe) that
-// ships in the "Upscayl" folder next to DDSConv.exe. It uses the same engine
-// and models as the Upscayl app, without the app or an internet connection.
+// is embedded into DDSConv.exe as resources. On first use it unpacks the engine,
+// its DLL and the models to %LOCALAPPDATA%\DDSConv\Upscayl, then starts it with
+// CreateProcess. If the build has no embedded files, it falls back to an
+// "Upscayl" folder next to DDSConv.exe.
 
 struct UpscaylModel {
     std::string id;     // Model name without extension, e.g. "upscayl-standard-4x"
     std::string label;  // Friendly name, e.g. "Upscayl Standard 4x"
 };
 
-// Folder with the bundled Upscayl engine and models (next to DDSConv.exe).
+// Folder that holds the Upscayl engine and models. This is the unpack folder
+// for embedded builds, or the "Upscayl" folder next to DDSConv.exe otherwise.
 std::string UpscaylFolder();
 
-// Lists the models found in <Upscayl>\models (each needs a .param and .bin).
-// The preferred model comes first.
+// Lists the available models (each needs a .param and .bin). The preferred
+// model comes first. For embedded builds the engine is not unpacked yet.
 std::vector<UpscaylModel> ListUpscaylModels();
 
-// True when upscayl-bin.exe and at least one model are present. When not,
-// error explains what is missing.
+// True when the engine and at least one model are ready. Embedded builds
+// unpack the files here on first use. When not, error explains what is missing.
 bool UpscaylAvailable(std::string* error = nullptr);
 
 // Upscales inputPng (PNG file) with the named model and writes outputPng.

@@ -119,35 +119,81 @@ static void SaveIniConfig()
 //   1.01.1-b3_debug    FUN_005d2b40   0x005D2B40
 //   1.02               FUN_004902b0   0x004902B0
 //
+// SizeOfImage is NOT used for detection. StartopiaPlusPatcher and other tools
+// add sections and change SizeOfImage, so a patched exe has the same code as
+// the stock build but a different image size. We match the PE TimeDateStamp
+// and verify the first 40 bytes of the targetable check function instead.
+//
+
+static const DWORD GAME_PREFERRED_BASE = 0x00400000;
+
 struct GameOffsets {
     const char* versionLabel;
     DWORD       timestamp;
-    DWORD       sizeOfImage;
-    DWORD       targetableCheck;
+    DWORD       targetableCheck;   // virtual address (preferred base 0x00400000)
+    BYTE        sig[40];           // first 40 bytes of targetableCheck
 };
 
 static const GameOffsets OFFSETS_1_00 = {
-    "Retail 1.00", 0x3B1043EA, 0x008C3A34, 0x004597C0
+    "Retail 1.00", 0x3B1043EA, 0x004597C0,
+    { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x57, 0x8B, 0xF9,
+      0x8B, 0x06, 0x8B, 0xCE, 0xFF, 0x50, 0x18, 0x83, 0xF8, 0x01,
+      0x0F, 0x85, 0xDB, 0x00, 0x00, 0x00, 0xD9, 0x86, 0x8A, 0x01,
+      0x00, 0x00, 0xD8, 0x1D, 0x24, 0x05, 0x73, 0x00, 0xDF, 0xE0 }
 };
 static const GameOffsets OFFSETS_1_01 = {
-    "1.01 / 1.01b", 0x3B727110, 0x008CD000, 0x0045B4D0
+    "1.01 / 1.01b", 0x3B727110, 0x0045B4D0,
+    { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x57, 0x8B, 0xF9,
+      0x8B, 0x06, 0x8B, 0xCE, 0xFF, 0x50, 0x18, 0x83, 0xF8, 0x01,
+      0x0F, 0x85, 0xDB, 0x00, 0x00, 0x00, 0xD9, 0x86, 0x8A, 0x01,
+      0x00, 0x00, 0xD8, 0x1D, 0x24, 0xC5, 0x73, 0x00, 0xDF, 0xE0 }
 };
 static const GameOffsets OFFSETS_1_01_1_B3 = {
-    "1.01.1-b3", 0x60985B0A, 0x00857000, 0x005CE2D0
+    "1.01.1-b3", 0x60985B0A, 0x005CE2D0,
+    { 0x55, 0x8B, 0xEC, 0x53, 0x56, 0x57, 0x8B, 0x7D, 0x08, 0x8B,
+      0xD9, 0x8B, 0xCF, 0x8B, 0x07, 0xFF, 0x50, 0x18, 0x83, 0xF8,
+      0x01, 0x0F, 0x85, 0xC1, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x10,
+      0x05, 0x04, 0x8F, 0x78, 0x00, 0x0F, 0x2F, 0x87, 0x8A, 0x01 }
 };
 static const GameOffsets OFFSETS_1_01_1_B3_DEBUG = {
-    "1.01.1-b3_debug", 0x625AC486, 0x00866000, 0x005D2B40
+    "1.01.1-b3_debug", 0x625AC486, 0x005D2B40,
+    { 0x55, 0x8B, 0xEC, 0x53, 0x56, 0x57, 0x8B, 0x7D, 0x08, 0x8B,
+      0xD9, 0x8B, 0xCF, 0x8B, 0x07, 0xFF, 0x50, 0x18, 0x83, 0xF8,
+      0x01, 0x0F, 0x85, 0xC1, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x10,
+      0x05, 0x40, 0x30, 0x79, 0x00, 0x0F, 0x2F, 0x87, 0x8A, 0x01 }
 };
 static const GameOffsets OFFSETS_1_02 = {
-    "1.02 Experimental", 0x4129209B, 0x0098F000, 0x004902B0
+    "1.02 Experimental", 0x4129209B, 0x004902B0,
+    { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x1C, 0x56, 0x89, 0x4D, 0xEC,
+      0x8B, 0x45, 0x08, 0x8B, 0x10, 0x8B, 0x4D, 0x08, 0xFF, 0x52,
+      0x18, 0x83, 0xF8, 0x01, 0x0F, 0x85, 0x40, 0x01, 0x00, 0x00,
+      0x8B, 0x45, 0x08, 0x89, 0x45, 0xFC, 0x8B, 0x4D, 0xFC, 0xD9 }
 };
 
 static const GameOffsets* g_offsets = nullptr;
+static DWORD g_gameSizeOfImage = 0;
+
+static uintptr_t ToRuntimeAddress(DWORD va)
+{
+    return g_baseAddress + static_cast<uintptr_t>(va - GAME_PREFERRED_BASE);
+}
+
+static bool CheckBytesAtVA(DWORD va, const BYTE* expected, size_t len)
+{
+    __try {
+        const BYTE* ptr = reinterpret_cast<const BYTE*>(ToRuntimeAddress(va));
+        return memcmp(ptr, expected, len) == 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 static const GameOffsets* DetectGameBuild()
 {
     g_baseAddress = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     g_gameTimeStamp = 0;
+    g_gameSizeOfImage = 0;
 
     if (g_baseAddress == 0) return nullptr;
 
@@ -155,21 +201,41 @@ static const GameOffsets* DetectGameBuild()
         const IMAGE_DOS_HEADER* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_baseAddress);
         const IMAGE_NT_HEADERS* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(g_baseAddress + dos->e_lfanew);
         g_gameTimeStamp = nt->FileHeader.TimeDateStamp;
-        DWORD sizeOfImage = nt->OptionalHeader.SizeOfImage;
-
-        const GameOffsets* table[] = {
-            &OFFSETS_1_00, &OFFSETS_1_01, &OFFSETS_1_01_1_B3,
-            &OFFSETS_1_01_1_B3_DEBUG, &OFFSETS_1_02
-        };
-        for (const GameOffsets* entry : table) {
-            if (entry->timestamp == g_gameTimeStamp && entry->sizeOfImage == sizeOfImage) {
-                return entry;
-            }
-        }
+        g_gameSizeOfImage = nt->OptionalHeader.SizeOfImage;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
+
+    const GameOffsets* const table[] = {
+        &OFFSETS_1_00, &OFFSETS_1_01, &OFFSETS_1_01_1_B3,
+        &OFFSETS_1_01_1_B3_DEBUG, &OFFSETS_1_02
+    };
+
+    // Exact TimeDateStamp match first, confirmed by the code signature.
+    for (const GameOffsets* entry : table) {
+        if (entry->timestamp == g_gameTimeStamp) {
+            if (CheckBytesAtVA(entry->targetableCheck, entry->sig, sizeof(entry->sig))) {
+                LogMsg("[VERSION] Detected Startopia %s (TimeStamp=0x%08X, SizeOfImage=0x%08X).\n",
+                    entry->versionLabel, g_gameTimeStamp, g_gameSizeOfImage);
+                return entry;
+            }
+            LogMsg("[WARN] TimeStamp matches %s but code signature does not; trying other builds.\n",
+                entry->versionLabel);
+        }
+    }
+
+    // Repacked builds keep the code bytes but may change the PE TimeDateStamp.
+    for (const GameOffsets* entry : table) {
+        if (CheckBytesAtVA(entry->targetableCheck, entry->sig, sizeof(entry->sig))) {
+            LogMsg("[VERSION] Detected Startopia %s by code signature (TimeStamp=0x%08X, SizeOfImage=0x%08X).\n",
+                entry->versionLabel, g_gameTimeStamp, g_gameSizeOfImage);
+            return entry;
+        }
+    }
+
+    LogMsg("[WARN] Unknown Startopia build (TimeStamp=0x%08X, SizeOfImage=0x%08X); hooks skipped.\n",
+        g_gameTimeStamp, g_gameSizeOfImage);
     return nullptr;
 }
 
@@ -210,13 +276,7 @@ static unsigned int __fastcall hkTargetableCheck(void* self, void* edx, int* pee
 static void InstallTargetableHook()
 {
     g_offsets = DetectGameBuild();
-    if (!g_offsets) {
-        LogMsg("[VERSION] Unknown Startopia build (TimeStamp=0x%08X); hooks skipped.\n", g_gameTimeStamp);
-        return;
-    }
-
-    LogMsg("[VERSION] Detected Startopia %s (TimeStamp=0x%08X).\n",
-        g_offsets->versionLabel, g_gameTimeStamp);
+    if (!g_offsets) return;
 
     MH_STATUS status = MH_Initialize();
     if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) {
@@ -224,7 +284,7 @@ static void InstallTargetableHook()
         return;
     }
 
-    void* target = reinterpret_cast<void*>(g_baseAddress + g_offsets->targetableCheck);
+    void* target = reinterpret_cast<void*>(ToRuntimeAddress(g_offsets->targetableCheck));
     if (MH_CreateHook(target, reinterpret_cast<LPVOID>(&hkTargetableCheck),
             reinterpret_cast<LPVOID*>(&pOriginalTargetableCheck)) != MH_OK) {
         LogMsg("[ERROR] MH_CreateHook(targetableCheck at 0x%08X) failed.\n",
@@ -236,7 +296,8 @@ static void InstallTargetableHook()
         return;
     }
 
-    LogMsg("[OK] Hooked targetableCheck at 0x%08X.\n",
+    LogMsg("[OK] Hooked targetableCheck at 0x%08X (VA 0x%08X).\n",
+        static_cast<unsigned>(reinterpret_cast<uintptr_t>(target)),
         static_cast<unsigned>(g_offsets->targetableCheck));
 }
 

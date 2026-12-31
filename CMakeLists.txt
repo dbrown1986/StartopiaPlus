@@ -43,7 +43,7 @@ if(CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_CONFIGURATION_TYPES "Release" CACHE STRING "Build configuration types" FORCE)
 endif()
 
-if(MINGW)
+if(NOT MSVC)
     set(CMAKE_RC_COMPILE_OBJECT "<CMAKE_RC_COMPILER> -O coff <DEFINES> <INCLUDES> <FLAGS> -i <SOURCE> -o <OBJECT>")
 endif()
 
@@ -169,7 +169,7 @@ set(PATCHER_PAYLOAD_SOURCES
 )
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/startopia_plus.ico")
-    if(MINGW)
+    if(NOT MSVC)
         set(PATCHER_RES_OBJ "${CMAKE_CURRENT_BINARY_DIR}/StartopiaPlusPatcher.rc.obj")
         add_custom_command(
             OUTPUT "${PATCHER_RES_OBJ}"
@@ -299,7 +299,7 @@ set(WAVTOTFA_SOURCES
 )
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/WAVtoTFA/WAVtoTFA.rc")
-    if(MINGW)
+    if(NOT MSVC)
         set(WAVTOTFA_RES_OBJ "${CMAKE_CURRENT_BINARY_DIR}/WAVtoTFA.rc.obj")
         add_custom_command(
             OUTPUT "${WAVTOTFA_RES_OBJ}"
@@ -354,33 +354,158 @@ set(DDSCONV_SOURCES
     DDSConv/DDSConvCore.cpp
     DDSConv/DDSConvCore.h
     DDSConv/DDSConvGui.cpp
+    DDSConv/GeminiUpscale.cpp
+    DDSConv/GeminiUpscale.h
+    DDSConv/UpscaylUpscale.cpp
+    DDSConv/UpscaylUpscale.h
+    DDSConv/UpscaylResources.h
     DDSConv/stb_image.h
     DDSConv/stb_image_write.h
     DDSConv/stb_dxt.h
 )
 
+# Upscayl engine files are embedded into DDSConv.exe as resources (DDSConv.rc).
+# The folder can be in DDSConv/Upscayl or in the project root (Upscayl).
+set(DDSCONV_UPSCAYL_REL_FILES
+    upscayl-bin.exe
+    vcomp140.dll
+    models/upscayl-standard-4x.param
+    models/upscayl-standard-4x.bin
+    models/digital-art-4x.param
+    models/digital-art-4x.bin
+)
+set(DDSCONV_UPSCAYL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/Upscayl")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Upscayl/upscayl-bin.exe")
+    set(DDSCONV_UPSCAYL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Upscayl")
+endif()
+
+# Use absolute paths so Ninja finds them from the build folder.
+set(DDSCONV_UPSCAYL_FILES "")
+foreach(_rel ${DDSCONV_UPSCAYL_REL_FILES})
+    list(APPEND DDSCONV_UPSCAYL_FILES "${DDSCONV_UPSCAYL_DIR}/${_rel}")
+endforeach()
+
+set(DDSCONV_RC "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/DDSConv.rc")
-    if(MINGW)
+    set(DDSCONV_RC "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/DDSConv.rc")
+
+    # If engine files are missing, build a copy of the RC without those entries.
+    # This lets the build finish without the embedded Upscayl engine.
+    set(DDSConv_MISSING_UPSCAYL "")
+    foreach(_f ${DDSCONV_UPSCAYL_FILES})
+        if(NOT EXISTS "${_f}")
+            list(APPEND DDSConv_MISSING_UPSCAYL "${_f}")
+        endif()
+    endforeach()
+
+    if(DDSConv_MISSING_UPSCAYL)
+        message(WARNING "DDSConv Upscayl engine files are missing: ${DDSConv_MISSING_UPSCAYL}. "
+            "DDSConv will build without the embedded Upscayl engine. "
+            "Put the files in ${CMAKE_CURRENT_SOURCE_DIR}/Upscayl (project root) or ${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/Upscayl and build again to embed them.")
+        file(READ "${DDSCONV_RC}" _rc_text)
+        foreach(_f ${DDSConv_MISSING_UPSCAYL})
+            file(RELATIVE_PATH _rel "${DDSCONV_UPSCAYL_DIR}" "${_f}")
+            set(_rc_rel "Upscayl/${_rel}")
+            string(REPLACE "/" "[/\\\\]" _rc_rel_re "${_rc_rel}")
+            string(REGEX REPLACE "[^\n]*\"${_rc_rel_re}\"[^\n]*" "// removed missing resource: ${_rc_rel}" _rc_text "${_rc_text}")
+        endforeach()
+        set(DDSCONV_RC "${CMAKE_CURRENT_BINARY_DIR}/DDSConv.generated.rc")
+        file(WRITE "${DDSCONV_RC}" "${_rc_text}")
+    endif()
+
+    set(_ddsc_rc_depends "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/DDSConv.rc")
+    foreach(_f "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/app.ico"
+               "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/UpscaylResources.h"
+               ${DDSCONV_UPSCAYL_FILES})
+        if(EXISTS "${_f}")
+            list(APPEND _ddsc_rc_depends "${_f}")
+        endif()
+    endforeach()
+
+    if(NOT MSVC)
         set(DDSCONV_RES_OBJ "${CMAKE_CURRENT_BINARY_DIR}/DDSConv.rc.obj")
         add_custom_command(
             OUTPUT "${DDSCONV_RES_OBJ}"
             COMMAND "${CMAKE_RC_COMPILER}" -O coff
                 --include-dir="${CMAKE_CURRENT_SOURCE_DIR}/DDSConv"
-                -i "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/DDSConv.rc"
+                --include-dir="${CMAKE_CURRENT_SOURCE_DIR}"
+                -i "${DDSCONV_RC}"
                 -o "${DDSCONV_RES_OBJ}"
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/DDSConv.rc"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv/app.ico"
+            DEPENDS "${DDSCONV_RC}" ${_ddsc_rc_depends}
         )
         list(APPEND DDSCONV_SOURCES "${DDSCONV_RES_OBJ}")
     else()
-        list(APPEND DDSCONV_SOURCES DDSConv/DDSConv.rc)
+        list(APPEND DDSCONV_SOURCES "${DDSCONV_RC}")
+        # Make sure rc.exe can find app.ico and Upscayl/ in DDSConv or project root.
+        set_source_files_properties("${DDSCONV_RC}" PROPERTIES
+            COMPILE_FLAGS "/I\"${CMAKE_CURRENT_SOURCE_DIR}/DDSConv\" /I\"${CMAKE_CURRENT_SOURCE_DIR}\"")
     endif()
 endif()
 
 add_executable(DDSConv WIN32 ${DDSCONV_SOURCES})
 configure_startopia_target(DDSConv)
 target_include_directories(DDSConv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/DDSConv")
-target_link_libraries(DDSConv PRIVATE comdlg32 shell32 ole32 comctl32 gdi32 user32)
+target_link_libraries(DDSConv PRIVATE comdlg32 shell32 ole32 comctl32 gdi32 user32 winhttp)
+
+# AGENTS.md and the Upscayl folder go next to DDSConv.exe. Use an always-built
+# custom target instead of POST_BUILD so they are copied even when DDSConv.exe
+# was already up to date and did not relink.
+set(STARTOPIA_DDSConv_COPY_SCRIPT "${CMAKE_BINARY_DIR}/copy_ddsconv_runtime.cmake")
+file(WRITE "${STARTOPIA_DDSConv_COPY_SCRIPT}" [=[
+if(NOT DEFINED SRC_DIR OR NOT DEFINED DEST_DIR)
+    message(FATAL_ERROR "SRC_DIR and DEST_DIR are required")
+endif()
+if(NOT EXISTS "${DEST_DIR}")
+    file(MAKE_DIRECTORY "${DEST_DIR}")
+endif()
+
+set(_agents "${SRC_DIR}/DDSConv/AGENTS.md")
+if(EXISTS "${_agents}")
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_agents}" "${DEST_DIR}/AGENTS.md"
+        RESULT_VARIABLE _rc
+    )
+    if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR "Could not copy ${_agents}")
+    endif()
+endif()
+
+set(_upscayl "")
+foreach(_candidate "${SRC_DIR}/DDSConv/Upscayl" "${SRC_DIR}/Upscayl")
+    if(IS_DIRECTORY "${_candidate}")
+        set(_upscayl "${_candidate}")
+        break()
+    endif()
+endforeach()
+
+if(_upscayl STREQUAL "")
+    message(WARNING "Upscayl folder not found. Looked for ${SRC_DIR}/DDSConv/Upscayl and ${SRC_DIR}/Upscayl")
+else()
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E ${COPY_DIR} "${_upscayl}" "${DEST_DIR}/Upscayl"
+        RESULT_VARIABLE _rc
+    )
+    if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR "Could not copy ${_upscayl} to ${DEST_DIR}/Upscayl")
+    endif()
+    message(STATUS "Copied ${_upscayl} to ${DEST_DIR}/Upscayl")
+endif()
+]=])
+if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.26")
+    set(STARTOPIA_COPY_DIR copy_directory_if_different)
+else()
+    set(STARTOPIA_COPY_DIR copy_directory)
+endif()
+add_custom_target(DDSConvRuntimeFiles ALL
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DDEST_DIR=$<TARGET_FILE_DIR:DDSConv>"
+        "-DCOPY_DIR=${STARTOPIA_COPY_DIR}"
+        -P "${STARTOPIA_DDSConv_COPY_SCRIPT}"
+    COMMENT "Copying AGENTS.md and Upscayl folder next to DDSConv.exe"
+    VERBATIM
+)
+add_dependencies(DDSConvRuntimeFiles DDSConv)
 
 set_target_properties(DDSConv PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/tools"

@@ -1,1 +1,10 @@
 101 ICON "app.ico"
+
+#include "UpscaylResources.h"
+
+IDR_UPSCAYL_ENGINE RCDATA "Upscayl/upscayl-bin.exe"
+IDR_UPSCAYL_VCOMP RCDATA "Upscayl/vcomp140.dll"
+IDR_UPSCAYL_STANDARD_PARAM RCDATA "Upscayl/models/upscayl-standard-4x.param"
+IDR_UPSCAYL_STANDARD_BIN RCDATA "Upscayl/models/upscayl-standard-4x.bin"
+IDR_UPSCAYL_DIGITALART_PARAM RCDATA "Upscayl/models/digital-art-4x.param"
+IDR_UPSCAYL_DIGITALART_BIN RCDATA "Upscayl/models/digital-art-4x.bin"

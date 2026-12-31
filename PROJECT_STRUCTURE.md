@@ -46,9 +46,11 @@ DDSConv/                         standalone TGA/PNG/JPG/JPEG/BMP <-> DDT GUI too
   DDSConvCore.cpp/.h             converter core (no Windows dependencies)
   DDSConvGui.cpp                 Win32 GUI, batch conversion, preview, full-size view, alpha mask, Gemini and built-in AI upscale
   GeminiUpscale.cpp/.h           Gemini API upscale client (WinHTTP, API key from gemini_key.txt)
-  UpscaylUpscale.cpp/.h          built-in AI upscale: starts the bundled Upscayl engine (upscayl-bin.exe) as a child process
-  AGENTS.md                      default Gemini upscale instructions; copied next to DDSConv.exe at build
-  Upscayl/                       bundled Upscayl engine (upscayl-bin.exe, vcomp140.dll), models/ (ncnn models), licence files
+  UpscaylUpscale.cpp/.h          built-in AI upscale: unpacks the embedded Upscayl engine on first use, then starts it as a child process
+  UpscaylResources.h             resource IDs for the embedded Upscayl engine, DLL and models (shared with DDSConv.rc)
+  DDSConv.rc                     app icon plus the Upscayl RCDATA resources that are baked into DDSConv.exe
+  AGENTS.md                      default Gemini upscale instructions
+  Upscayl/                       Upscayl engine (upscayl-bin.exe, vcomp140.dll) and models/ (ncnn models) embedded into DDSConv.exe at build; licence files
   stb_image.h, stb_image_write.h, stb_dxt.h
 ```
 

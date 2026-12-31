@@ -980,6 +980,13 @@ static const char* PeepSpeciesLabel(int speciesId)
     return fallback;
 }
 
+// Species 1..4 are Scutters (droids). They have no mood data; writing moods
+// to them crashes the game, so the Moods tab never touches them.
+static bool IsScutterSpecies(int speciesId)
+{
+    return speciesId >= 1 && speciesId <= 4;
+}
+
 static DWORD g_lastCensusTickMs = 0;
 static bool  g_forceCensusRefresh = true;
 
@@ -1569,7 +1576,7 @@ void RefreshLiveEntityCounts(void* pPlayer)
                         continue; // do not count in the census or the Moods list
                     }
 
-                    if (moodPeepCount < MOOD_PEEP_LIST_MAX) {
+                    if (moodPeepCount < MOOD_PEEP_LIST_MAX && !IsScutterSpecies(sp)) {
                         MoodPeepEntry& me = moodPeeps[moodPeepCount++];
                         me.ptr = (DWORD)pEnt;
                         me.species = sp;
@@ -3189,6 +3196,7 @@ static int ExecuteSetMoods(int targetKind, DWORD targetPeep, const int values[PE
             if ((stateFlags & 0x10) != 0) continue; // destroyed
             if ((stateFlags & 0x08) != 0) continue; // departing
             if (GetEntityClassId(pEnt) != 1) continue; // Peeps and droids
+            if (IsScutterSpecies(GetEntitySubTypeId(pEnt, 1))) continue; // skip Scutters
 
             signed char deck = *(signed char*)(pEnt + 0x3F);
             if (deck < 0 || deck > 2) continue;
@@ -3245,6 +3253,7 @@ static int ExecuteReadMoods(int targetKind, DWORD targetPeep, int outValues[PEEP
             if ((stateFlags & 0x10) != 0) continue;
             if ((stateFlags & 0x08) != 0) continue;
             if (GetEntityClassId(pEnt) != 1) continue;
+            if (IsScutterSpecies(GetEntitySubTypeId(pEnt, 1))) continue; // skip Scutters
 
             signed char deck = *(signed char*)(pEnt + 0x3F);
             if (deck < 0 || deck > 2) continue;
@@ -4258,7 +4267,7 @@ LRESULT CALLBACK ClassicMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         CreateWindowA("STATIC",
             "Same nine attributes and the same order as moods.txt:\n"
             "mind, body, soul, love, nourishment, sleep, fun, toilet, drunkness.\n"
-            "Drunkness 0 = sober. Works on all detected game builds.",
+            "Drunkness 0 = sober. Scutters are skipped. Works on all detected game builds.",
             WS_CHILD | WS_CLIPSIBLINGS, 22, 504, 423, 48, hwnd, (HMENU)IDC_LBL_MOOD_NOTE, nullptr, nullptr);
 
         // --- TAB 4: Build Changers ---
@@ -5570,7 +5579,7 @@ void RenderImGuiMenuContents()
                 "may make a large station slow. Drunkness at 0 is sober. "
                 "The mood list uses the same nine attributes and the same order as moods.txt: "
                 "mind, body, soul, love, nourishment, sleep, fun, toilet, drunkness. "
-                "Works on all detected game builds.");
+                "Scutters (droids) are skipped. Works on all detected game builds.");
 
             ImGui::EndTabItem();
         }

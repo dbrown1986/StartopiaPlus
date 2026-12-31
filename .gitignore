@@ -52,3 +52,9 @@ build_msvc.log
 *.exe
 *.so
 *.dylib
+
+# Bundled Upscayl engine files (embedded into DDSConv.exe at build time)
+!DDSConv/Upscayl/upscayl-bin.exe
+!DDSConv/Upscayl/vcomp140.dll
+!Upscayl/upscayl-bin.exe
+!Upscayl/vcomp140.dll
