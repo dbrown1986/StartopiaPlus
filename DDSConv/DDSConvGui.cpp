@@ -61,12 +61,15 @@ enum ControlID {
     IDC_BTN_GETKEY = 220,
     IDC_BTN_KEYHELP = 221,
     IDC_CHK_UPSCAYL = 222,
-    IDC_COMBO_UPSCAYL = 223
+    IDC_COMBO_UPSCAYL = 223,
+    IDC_CHK_TGAEXT = 224
 };
 
 HWND g_hEditInput = nullptr;
 HWND g_hEditAlpha = nullptr;
 HWND g_hChkAlpha = nullptr;
+HWND g_hChkTgaExt = nullptr;
+HWND g_hMainWnd = nullptr;
 HWND g_hChkUpscale = nullptr;
 HWND g_hChkUpscayl = nullptr;
 HWND g_hComboUpscayl = nullptr;
@@ -81,6 +84,7 @@ HFONT g_hFont = nullptr;
 std::vector<std::string> g_inputs;
 std::vector<UpscaylModel> g_upscaylModels;
 bool g_batchMode = false;
+std::string g_lastSuggestedOutput; // Last output path DDSConv filled in by itself
 
 const char* kPreviewClassName = "StartopiaDdsPreviewClass";
 const char* kFullSizeClassName = "StartopiaDdsFullSizeClass";
@@ -200,10 +204,22 @@ std::string OutputStemFor(const std::string& input, DdsOutputFormat effectiveFor
     return stem;
 }
 
-std::string SuggestedOutputPath(const std::string& input, DdsOutputFormat requested)
+// File name for one input. When addTgaExt is true and the output is DDT, the
+// name gets ".tga" before ".ddt" (internals.tga -> internals.tga.ddt).
+std::string OutputFileNameFor(const std::string& input, DdsOutputFormat effective, bool addTgaExt)
+{
+    std::string stem = OutputStemFor(input, effective);
+    if (addTgaExt && effective == DdsOutputFormat::DDT && !EndsWithNoCase(stem, ".tga")) {
+        stem += ".tga";
+    }
+    return stem + DdsOutputExtension(effective);
+}
+
+std::string SuggestedOutputPath(const std::string& input, DdsOutputFormat requested,
+                                bool addTgaExt = false)
 {
     DdsOutputFormat effective = ResolveDdsOutputFormat(input.c_str(), requested);
-    std::string name = OutputStemFor(input, effective) + DdsOutputExtension(effective);
+    std::string name = OutputFileNameFor(input, effective, addTgaExt);
     return JoinPath(GetParentDir(input), name);
 }
 
@@ -621,7 +637,9 @@ void ApplyInputSelection(const std::vector<std::string>& files, bool batchFolder
     else {
         SetWindowTextA(g_hEditInput, g_inputs[0].c_str());
         SetWindowTextA(g_hLblOutput, "Output File:");
-        std::string suggested = SuggestedOutputPath(g_inputs[0], CurrentOutputFormat());
+        std::string suggested = SuggestedOutputPath(g_inputs[0], CurrentOutputFormat(),
+                                                    GetCheck(g_hMainWnd, IDC_CHK_TGAEXT));
+        g_lastSuggestedOutput = suggested;
         SetWindowTextA(g_hEditOutput, suggested.c_str());
         SetWindowTextA(g_hLblStatus, "1 file selected. Ready to convert.");
     }
@@ -636,7 +654,22 @@ void UpdateOutputForFormat()
         }
         return;
     }
-    std::string suggested = SuggestedOutputPath(g_inputs[0], CurrentOutputFormat());
+    std::string suggested = SuggestedOutputPath(g_inputs[0], CurrentOutputFormat(),
+                                                GetCheck(g_hMainWnd, IDC_CHK_TGAEXT));
+    g_lastSuggestedOutput = suggested;
+    SetWindowTextA(g_hEditOutput, suggested.c_str());
+}
+
+// Refreshes the suggested output file after the .tga name checkbox changes.
+// A path typed by the user is left alone.
+void OnTgaExtChanged()
+{
+    if (g_inputs.empty() || g_batchMode || g_inputs.size() > 1) return;
+    std::string current = GetWindowTextStr(g_hEditOutput);
+    if (!current.empty() && current != g_lastSuggestedOutput) return;
+    std::string suggested = SuggestedOutputPath(g_inputs[0], CurrentOutputFormat(),
+                                                GetCheck(g_hMainWnd, IDC_CHK_TGAEXT));
+    g_lastSuggestedOutput = suggested;
     SetWindowTextA(g_hEditOutput, suggested.c_str());
 }
 
@@ -908,6 +941,7 @@ void OnConvert(HWND hParent)
     }
 
     const bool useMask = GetCheck(hParent, IDC_CHK_ALPHA);
+    const bool addTgaExt = GetCheck(hParent, IDC_CHK_TGAEXT);
     const UpscaleChoice upscale = GetUpscaleChoice(hParent);
     std::string alphaSource = TrimStr(GetWindowTextStr(g_hEditAlpha));
     std::string apiKey = TrimStr(GetWindowTextStr(g_hEditKey));
@@ -964,7 +998,7 @@ void OnConvert(HWND hParent)
         const std::string& input = g_inputs[i];
         DdsOutputFormat effective = ResolveDdsOutputFormat(input.c_str(), requested);
         std::string output = JoinPath(outField,
-            OutputStemFor(input, effective) + DdsOutputExtension(effective));
+            OutputFileNameFor(input, effective, addTgaExt));
 
         char progress[320];
         snprintf(progress, sizeof(progress), "Converting %zu / %zu: %s...",
@@ -1103,6 +1137,8 @@ void OnAbout(HWND hParent)
         "Outputs: DDT (DXT1 when opaque, DXT5 with alpha), TGA, PNG, BMP, JPEG\n"
         "Preview: click Preview to view the selected image or DDT texture. "
         "Transparency is shown on a checkerboard.\n"
+        "File names: tick 'Add .tga to DDT names' to save internals.tga as\n"
+        "internals.tga.ddt instead of internals.ddt.\n"
         "Alpha Mask: tick the alpha mask checkbox to let DDSConv decide when a mask\n"
         "is needed. If an editor or upscaler drops the alpha channel, set Mask File or\n"
         "Mask Folder to the original DDT or image. Leave the field empty to use an\n"
@@ -1605,6 +1641,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
     case WM_CREATE: {
+        g_hMainWnd = hWnd;
         g_hFont = CreateFontA(
             -14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -1629,7 +1666,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             580, 93, 84, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_OUT)), nullptr, nullptr);
 
         HWND hGroup = CreateWindowA("BUTTON", "Output Format", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-            16, 132, 648, 66, hWnd, nullptr, nullptr, nullptr);
+            16, 132, 648, 90, hWnd, nullptr, nullptr, nullptr);
         HWND hLblFormat = CreateWindowA("STATIC", "Convert to:", WS_CHILD | WS_VISIBLE,
             30, 154, 80, 20, hWnd, nullptr, nullptr, nullptr);
         g_hComboFormat = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
@@ -1643,67 +1680,70 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         HWND hHint = CreateWindowA("STATIC",
             "Images that break the DXT or Startopia rules are resized and fixed automatically, not rejected.",
             WS_CHILD | WS_VISIBLE, 30, 175, 620, 18, hWnd, nullptr, nullptr, nullptr);
+        g_hChkTgaExt = CreateWindowA("BUTTON", "Add .tga to DDT names (internals.tga becomes internals.tga.ddt)",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            30, 196, 620, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_TGAEXT)), nullptr, nullptr);
 
         HWND hAlphaGroup = CreateWindowA("BUTTON", "Alpha Mask", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-            16, 204, 648, 90, hWnd, nullptr, nullptr, nullptr);
+            16, 228, 648, 90, hWnd, nullptr, nullptr, nullptr);
         g_hChkAlpha = CreateWindowA("BUTTON", "Auto-apply an alpha mask when the image has no transparency",
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            30, 222, 620, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_ALPHA)), nullptr, nullptr);
+            30, 246, 620, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_ALPHA)), nullptr, nullptr);
         SendMessageA(g_hChkAlpha, BM_SETCHECK, BST_CHECKED, 0);
         g_hEditAlpha = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-            30, 244, 420, 24, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_ALPHA)), nullptr, nullptr);
+            30, 268, 420, 24, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_ALPHA)), nullptr, nullptr);
         HWND hBtnAlphaFile = CreateWindowA("BUTTON", "Mask File...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            456, 243, 88, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ALPHA_FILE)), nullptr, nullptr);
+            456, 267, 88, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ALPHA_FILE)), nullptr, nullptr);
         HWND hBtnAlphaFolder = CreateWindowA("BUTTON", "Mask Folder...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            550, 243, 100, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ALPHA_FOLDER)), nullptr, nullptr);
+            550, 267, 100, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ALPHA_FOLDER)), nullptr, nullptr);
         HWND hAlphaHint = CreateWindowA("STATIC",
             "Mask file or folder. Leave empty to look in an AlphaMasks folder next to the input or DDSConv.exe.",
-            WS_CHILD | WS_VISIBLE, 30, 272, 620, 16, hWnd, nullptr, nullptr, nullptr);
+            WS_CHILD | WS_VISIBLE, 30, 296, 620, 16, hWnd, nullptr, nullptr, nullptr);
 
         HWND hUpscaleGroup = CreateWindowA("BUTTON", "AI Upscale", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-            16, 300, 648, 112, hWnd, nullptr, nullptr, nullptr);
+            16, 324, 648, 112, hWnd, nullptr, nullptr, nullptr);
         g_hChkUpscayl = CreateWindowA("BUTTON", "Upscale images with the built-in AI (Upscayl, 4x, works offline)",
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            30, 318, 415, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_UPSCAYL)), nullptr, nullptr);
+            30, 342, 415, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_UPSCAYL)), nullptr, nullptr);
         HWND hLblModel = CreateWindowA("STATIC", "Model:", WS_CHILD | WS_VISIBLE,
-            452, 322, 46, 18, hWnd, nullptr, nullptr, nullptr);
+            452, 346, 46, 18, hWnd, nullptr, nullptr, nullptr);
         g_hComboUpscayl = CreateWindowA("COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-            500, 316, 150, 150, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_COMBO_UPSCAYL)), nullptr, nullptr);
+            500, 340, 150, 150, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_COMBO_UPSCAYL)), nullptr, nullptr);
         g_hChkUpscale = CreateWindowA("BUTTON", "Upscale images with Gemini (cloud AI, needs an API key)",
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            30, 340, 620, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_UPSCALE)), nullptr, nullptr);
+            30, 364, 620, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_UPSCALE)), nullptr, nullptr);
         HWND hLblKey = CreateWindowA("STATIC", "Gemini API key:", WS_CHILD | WS_VISIBLE,
-            30, 366, 90, 18, hWnd, nullptr, nullptr, nullptr);
+            30, 390, 90, 18, hWnd, nullptr, nullptr, nullptr);
         g_hEditKey = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD,
-            122, 362, 318, 24, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_KEY)), nullptr, nullptr);
+            122, 386, 318, 24, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_KEY)), nullptr, nullptr);
         HWND hBtnGetKey = CreateWindowA("BUTTON", "Get API Key...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            448, 361, 100, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_GETKEY)), nullptr, nullptr);
+            448, 385, 100, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_GETKEY)), nullptr, nullptr);
         HWND hBtnKeyHelp = CreateWindowA("BUTTON", "Help...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            554, 361, 96, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_KEYHELP)), nullptr, nullptr);
+            554, 385, 96, 26, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_KEYHELP)), nullptr, nullptr);
         HWND hUpscaleHint = CreateWindowA("STATIC",
             "Built-in AI is part of DDSConv.exe (unpacks on first use). Gemini reads AGENTS.md and needs an API key.",
-            WS_CHILD | WS_VISIBLE, 30, 388, 620, 16, hWnd, nullptr, nullptr, nullptr);
+            WS_CHILD | WS_VISIBLE, 30, 412, 620, 16, hWnd, nullptr, nullptr, nullptr);
 
         HWND hLblLog = CreateWindowA("STATIC", "Conversion log:", WS_CHILD | WS_VISIBLE,
-            16, 418, 300, 20, hWnd, nullptr, nullptr, nullptr);
+            16, 442, 300, 20, hWnd, nullptr, nullptr, nullptr);
         g_hEditLog = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | ES_NOHIDESEL,
-            16, 436, 648, 122, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_LOG)), nullptr, nullptr);
+            16, 460, 648, 122, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_LOG)), nullptr, nullptr);
         g_hLblStatus = CreateWindowA("STATIC",
             "Ready. Select files or a folder, or drop them onto this window.",
             WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
-            16, 564, 648, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LBL_STATUS)), nullptr, nullptr);
+            16, 588, 648, 20, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LBL_STATUS)), nullptr, nullptr);
 
         HWND hBtnPreview = CreateWindowA("BUTTON", "Preview", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            16, 588, 96, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_PREVIEW)), nullptr, nullptr);
+            16, 612, 96, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_PREVIEW)), nullptr, nullptr);
         HWND hBtnConvert = CreateWindowA("BUTTON", "Convert", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-            432, 588, 96, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CONVERT)), nullptr, nullptr);
+            432, 612, 96, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CONVERT)), nullptr, nullptr);
         HWND hBtnAbout = CreateWindowA("BUTTON", "About", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            536, 588, 68, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ABOUT)), nullptr, nullptr);
+            536, 612, 68, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ABOUT)), nullptr, nullptr);
         HWND hBtnExit = CreateWindowA("BUTTON", "Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            612, 588, 52, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_EXIT)), nullptr, nullptr);
+            612, 612, 52, 30, hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_EXIT)), nullptr, nullptr);
 
         SetCtrlFont(hLblIn);
         SetCtrlFont(g_hEditInput);
@@ -1716,6 +1756,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         SetCtrlFont(hLblFormat);
         SetCtrlFont(g_hComboFormat);
         SetCtrlFont(hHint);
+        SetCtrlFont(g_hChkTgaExt);
         SetCtrlFont(hAlphaGroup);
         SetCtrlFont(g_hChkAlpha);
         SetCtrlFont(g_hEditAlpha);
@@ -1796,6 +1837,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         else if (id == IDC_COMBO_FORMAT && HIWORD(wParam) == CBN_SELCHANGE) {
             OnFormatChanged();
         }
+        else if (id == IDC_CHK_TGAEXT && HIWORD(wParam) == BN_CLICKED) {
+            OnTgaExtChanged();
+        }
         else if (id == IDC_CHK_UPSCAYL && HIWORD(wParam) == BN_CLICKED) {
             if (GetCheck(hWnd, IDC_CHK_UPSCAYL)) {
                 CheckDlgButton(hWnd, IDC_CHK_UPSCALE, BST_UNCHECKED);
@@ -1874,7 +1918,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     }
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc = { 0, 0, 680, 646 };
+    RECT rc = { 0, 0, 680, 670 };
     AdjustWindowRect(&rc, style, FALSE);
 
     HWND hWnd = CreateWindowExA(
