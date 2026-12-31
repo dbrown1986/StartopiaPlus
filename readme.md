@@ -4,6 +4,10 @@
   <img width="416" height="624" alt="StartopiaPlusCover" src="https://github.com/user-attachments/assets/2acc1b49-8445-4be0-b274-d6fad5122632" />
 </p>
 
+<div align="center">
+  <a href="https://discord.gg/rwFuJxyF4V">Join the Discord</a> | <a href="https://startopia.archeonindustries.com">Visit Website</a>
+</div><br/>
+
 A comprehensive native C/C++ modding suite, binary patcher, plugin ecosystem, and standalone asset toolkit for Mucky Foot's 2001 sci-fi space station simulation, **Startopia** (targeting `1.00`, `1.01`, `1.01.1-b3`, `1.01.1-b3_debug`, and `1.02`).
 
 > **Note on Experimental Components:** Items marked with an asterisk (**`[*]`**) are **early work-in-progress** and may not be fully functional or complete.
