@@ -9,6 +9,7 @@
 #include <cctype>
 #include "MinHook.h"
 #include "LooseImageConverter.h"
+#include "StartopiaPluginAPI.h"
 
 // ==============================================================================
 // StartopiaGraphics
@@ -53,6 +54,7 @@ static char      g_assetsDir[MAX_PATH * 2]{};
 static char      g_cacheDir[MAX_PATH * 2]{};
 static FILE*     g_logFile = nullptr;
 static HMODULE   g_hSelfModule = nullptr;
+static char      g_status[128] = "loaded";
 
 static bool g_hookInstalled = false;
 static bool g_mhInitializedHere = false;
@@ -175,6 +177,13 @@ static bool ParseIniBool(const char* value, bool defaultValue)
 
 static void LogGraphics(const char* fmt, ...)
 {
+    char message[2048];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+
+    if (SP_LogWrite("StartopiaGraphics", "INFO", message)) return;
     if (!g_config.enableLog) return;
     if (!g_logFile && g_logPath[0]) {
         fopen_s(&g_logFile, g_logPath, "a");
@@ -183,12 +192,6 @@ static void LogGraphics(const char* fmt, ...)
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
-
-    char message[2048];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(message, sizeof(message), fmt, args);
-    va_end(args);
 
     fprintf(g_logFile, "[%04d-%02d-%02d %02d:%02d:%02d.%03d] %s",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, message);
@@ -200,6 +203,18 @@ static void LogGraphics(const char* fmt, ...)
         g_logFile = nullptr;
         remove(g_logPath);
     }
+}
+
+static void SetGraphicsStatus(const char* status)
+{
+    size_t i = 0;
+    if (status) {
+        for (; status[i] != '\0' && i + 1 < sizeof(g_status); ++i) {
+            g_status[i] = status[i];
+        }
+    }
+    g_status[i] = '\0';
+    SP_LogSetStatus("StartopiaGraphics", g_status);
 }
 
 static bool IsAbsolutePath(const char* path)
@@ -765,7 +780,10 @@ static void InstallOverlayHook()
 
     LoadOrCreateConfig();
 
-    if (!g_config.enabled) return;
+    if (!g_config.enabled) {
+        SetGraphicsStatus("disabled (config)");
+        return;
+    }
 
     EnsureDirectoryTree(g_assetsDir);
     if (g_config.looseImages) EnsureDirectoryTree(g_cacheDir);
@@ -792,6 +810,7 @@ static void InstallOverlayHook()
         : nullptr;
     if (!createFileAddress) {
         LogGraphics("[ERROR] Could not find CreateFileA.\n");
+        SetGraphicsStatus("error (CreateFileA not found)");
         return;
     }
 
@@ -801,23 +820,30 @@ static void InstallOverlayHook()
     }
     else if (status != MH_ERROR_ALREADY_INITIALIZED) {
         LogGraphics("[ERROR] MH_Initialize failed (status %d).\n", static_cast<int>(status));
+        snprintf(g_status, sizeof(g_status), "error (MinHook init %d)", static_cast<int>(status));
+        SP_LogSetStatus("StartopiaGraphics", g_status);
         return;
     }
 
     status = MH_CreateHook(createFileAddress, reinterpret_cast<LPVOID>(&hkCreateFileA), reinterpret_cast<LPVOID*>(&g_createFileA));
     if (status != MH_OK) {
         LogGraphics("[ERROR] MH_CreateHook(CreateFileA) failed (status %d).\n", static_cast<int>(status));
+        snprintf(g_status, sizeof(g_status), "error (MinHook create %d)", static_cast<int>(status));
+        SP_LogSetStatus("StartopiaGraphics", g_status);
         return;
     }
 
     status = MH_EnableHook(createFileAddress);
     if (status != MH_OK) {
         LogGraphics("[ERROR] MH_EnableHook(CreateFileA) failed (status %d).\n", static_cast<int>(status));
+        snprintf(g_status, sizeof(g_status), "error (MinHook enable %d)", static_cast<int>(status));
+        SP_LogSetStatus("StartopiaGraphics", g_status);
         return;
     }
 
     g_hookInstalled = true;
     LogGraphics("[OK] Texture and model overlay hook active.\n");
+    SetGraphicsStatus("active");
 }
 
 static void RemoveOverlayHook()
@@ -842,11 +868,13 @@ static void RemoveOverlayHook()
         fclose(g_logFile);
         g_logFile = nullptr;
     }
+    SetGraphicsStatus("stopped");
 }
 
 // Optional export called by StartopiaPluginsLoader.dll.
 extern "C" __declspec(dllexport) void InitializeASI()
 {
+    SP_LogSetStatus("StartopiaGraphics", g_status);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/)

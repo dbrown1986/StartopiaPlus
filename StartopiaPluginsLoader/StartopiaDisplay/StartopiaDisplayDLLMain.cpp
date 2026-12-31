@@ -10,6 +10,7 @@
 #include <cstring>
 #include <intrin.h>
 #include "../../Shared/MinHook.h"
+#include "StartopiaPluginAPI.h"
 
 #if !defined(_MSC_VER)
     #undef __try
@@ -45,6 +46,7 @@ static char          g_logPath[MAX_PATH]{};
 static FILE* g_logFile = nullptr;
 static bool          g_pluginInitialized = false;
 static HMODULE       g_hSelfModule = nullptr;
+static const char*   g_status = "loaded";
 
 static HWND    g_gameHwnd = nullptr;
 static HWND    g_ddHwnd = nullptr;
@@ -108,6 +110,13 @@ static void ApplyBorderlessStyle(HWND hwnd)
 
 static void LogDisplay(const char* fmt, ...)
 {
+    char msgBuf[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msgBuf, sizeof(msgBuf), fmt, args);
+    va_end(args);
+
+    if (SP_LogWrite("StartopiaDisplay", "INFO", msgBuf)) return;
     if (!g_config.enableLog) return;
     if (!g_logFile && g_logPath[0] != '\0') {
         fopen_s(&g_logFile, g_logPath, "a");
@@ -117,17 +126,17 @@ static void LogDisplay(const char* fmt, ...)
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
-    char msgBuf[1024];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(msgBuf, sizeof(msgBuf), fmt, args);
-    va_end(args);
-
     fprintf(g_logFile, "[%04d-%02d-%02d %02d:%02d:%02d.%03d] %s",
         st.wYear, st.wMonth, st.wDay,
         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
         msgBuf);
     fflush(g_logFile);
+}
+
+static void SetDisplayStatus(const char* status)
+{
+    g_status = status;
+    SP_LogSetStatus("StartopiaDisplay", g_status);
 }
 
 // Present-path diagnostics (only written to StartopiaDisplay.log when EnableLog=true).
@@ -142,7 +151,7 @@ static DWORD g_presLockFlags = 0;
 static LONG g_presLockRect[4] = { 0, 0, 0, 0 };
 static void LogPresentStats()
 {
-    if (!g_config.enableLog) return;
+    if (!g_config.enableLog && !SP_LogAvailable()) return;
     const DWORD now = GetTickCount();
     if (g_presLogTick != 0 && now - g_presLogTick < 2000) return;
     g_presLogTick = now;
@@ -1359,10 +1368,13 @@ HRESULT WINAPI hkDirectDrawCreateEx(GUID* lpGuid, LPVOID* lplpDD, REFIID iid, IU
     return hr;
 }
 
-static void InstallHooks()
+static bool InstallHooks()
 {
     HMODULE hExe = GetModuleHandleA(nullptr);
-    if (!hExe) return;
+    if (!hExe) {
+        SetDisplayStatus("error (no game module)");
+        return false;
+    }
 
     MH_Initialize();
 
@@ -1420,6 +1432,7 @@ static void InstallHooks()
     MH_EnableHook(MH_ALL_HOOKS);
     LogDisplay("[INIT] StartopiaDisplay plugin active (ForceWindowed=%d, %dx%d, StretchBink=%d).\n",
         g_config.forceWindowed ? 1 : 0, g_config.windowWidth, g_config.windowHeight, g_config.stretchIntroVideos ? 1 : 0);
+    return true;
 }
 
 static bool IsStubLauncherProcess()
@@ -1448,13 +1461,17 @@ static void InitBorderlessPlugin()
 
     if (!IsStubLauncherProcess()) {
         LoadOrCreateDisplayIni();
-        InstallHooks();
+        if (InstallHooks()) SetDisplayStatus("active");
+    }
+    else {
+        SetDisplayStatus("inactive (stub launcher)");
     }
 }
 
 extern "C" __declspec(dllexport) void InitializeASI()
 {
     InitBorderlessPlugin();
+    SP_LogSetStatus("StartopiaDisplay", g_status);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved)
@@ -1465,6 +1482,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         InitBorderlessPlugin();
     }
     else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        SetDisplayStatus("stopped");
         if (g_logFile) {
             fclose(g_logFile);
             g_logFile = nullptr;

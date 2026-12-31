@@ -10,6 +10,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <tlhelp32.h>
+#include "StartopiaPluginAPI.h"
 
 #if defined(_MSC_VER)
 #pragma comment(lib, "user32.lib")
@@ -197,17 +198,28 @@
 #pragma comment(linker, "/export:waveOutWrite=C:\\Windows\\SysWOW64\\winmm.waveOutWrite")
 #endif
 
-static std::vector<HMODULE> g_loadedPlugins;
+struct LoadedPluginInfo {
+    std::string fileName;
+    HMODULE module;
+    unsigned long loadMs;
+    unsigned long initMs;
+    bool hasInitializeASI;
+    char status[256];
+};
+static std::vector<LoadedPluginInfo> g_loadedPlugins;
+static CRITICAL_SECTION g_pluginLock;
+static bool g_pluginLockReady = false;
 
 // =============================================================================
-// Diagnostics: persistent log, crash logger, main-thread watchdog
+// Diagnostics: persistent log, optional CLI console, crash logger, watchdog
 //
 // The loader stays in the game process for the whole session. The watchdog
 // checks the game's main message thread every second. If that thread stops
 // answering, or the process crashes, it writes the thread states, module
 // names and stack frames to StartopiaPlugins.log. The module names show if a
 // plugin or the engine itself is the cause. Settings live in
-// StartopiaPlugins.ini under [Diagnostics].
+// StartopiaPlugins.ini under [Diagnostics]. The optional CLI and third-party
+// log mirror live under [Console].
 // =============================================================================
 static FILE* g_log = nullptr;
 static CRITICAL_SECTION g_logLock;
@@ -220,6 +232,30 @@ static volatile LONG g_crashLogBusy = 0;
 static volatile LONG g_crashCount = 0;
 static volatile LONG g_watchdogRunning = 0;
 static HWND g_gameHwnd = nullptr;
+
+struct ConsoleConfig {
+    int enabled;
+    int mirrorLogs;
+    int captureDebugOutput;
+    int mirrorPollMs;
+};
+static ConsoleConfig g_consoleCfg = { 0, 1, 1, 500 };
+
+static CRITICAL_SECTION g_consoleLock;
+static bool g_consoleLockReady = false;
+static CRITICAL_SECTION g_mirrorLock;
+static bool g_mirrorLockReady = false;
+static HANDLE g_consoleOut = nullptr;
+static HANDLE g_consoleIn = nullptr;
+static std::vector<std::string> g_consoleBacklog;
+static bool g_consoleReady = false;
+static char g_consoleFilter[128] = {};
+static volatile LONG g_consoleRunning = 0;
+static volatile LONG g_consolePaused = 0;
+static volatile LONG g_mirrorRunning = 0;
+static const size_t kConsoleBacklogLimit = 2000;
+
+static void ConsolePrint(const char* text, bool applyFilter);
 
 struct DiagConfig {
     int watchdog;
@@ -272,7 +308,498 @@ static void Log(const char* fmt, ...)
     }
     std::fputs(line, g_log);
     std::fflush(g_log);
+
+    // The log file always gets the line. The console is an optional second
+    // sink. Lines written before the console is ready wait in a bounded queue.
+    bool toConsole = false;
+    if (g_consoleCfg.enabled) {
+        if (!g_consoleReady) {
+            if (g_consoleBacklog.size() < kConsoleBacklogLimit) {
+                g_consoleBacklog.push_back(line);
+            }
+        } else {
+            toConsole = true;
+        }
+    }
     if (locked) LeaveCriticalSection(&g_logLock);
+    if (toConsole && InterlockedCompareExchange(&g_consolePaused, 0, 0) == 0) {
+        ConsolePrint(line, true);
+    }
+}
+
+static bool EqualsNoCase(const char* a, const char* b)
+{
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (std::tolower(static_cast<unsigned char>(*a)) !=
+            std::tolower(static_cast<unsigned char>(*b))) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool ContainsNoCase(const char* text, const char* needle)
+{
+    if (!text || !needle || needle[0] == '\0') return true;
+    size_t needleLen = std::strlen(needle);
+    for (const char* p = text; *p; ++p) {
+        size_t i = 0;
+        while (i < needleLen && p[i] &&
+               std::tolower(static_cast<unsigned char>(p[i])) ==
+               std::tolower(static_cast<unsigned char>(needle[i]))) {
+            ++i;
+        }
+        if (i == needleLen) return true;
+    }
+    return false;
+}
+
+static std::string TrimCopy(const std::string& text)
+{
+    size_t start = 0;
+    while (start < text.size() && std::isspace(static_cast<unsigned char>(text[start]))) ++start;
+    size_t end = text.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
+    return text.substr(start, end - start);
+}
+
+static void ConsoleWriteRaw(const char* text)
+{
+    if (!g_consoleOut || !text) return;
+    DWORD written = 0;
+    DWORD len = static_cast<DWORD>(std::strlen(text));
+    if (len == 0) return;
+    if (!WriteConsoleA(g_consoleOut, text, len, &written, nullptr)) {
+        WriteFile(g_consoleOut, text, len, &written, nullptr);
+    }
+}
+
+static void ConsolePrint(const char* text, bool applyFilter)
+{
+    if (!g_consoleOut || !text) return;
+    if (applyFilter && g_consoleFilter[0] != '\0' && !ContainsNoCase(text, g_consoleFilter)) return;
+
+    std::string out(text);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    out += "\r\n";
+
+    if (g_consoleLockReady) EnterCriticalSection(&g_consoleLock);
+    ConsoleWriteRaw(out.c_str());
+    if (g_consoleLockReady) LeaveCriticalSection(&g_consoleLock);
+}
+
+static void ConsolePrintf(const char* fmt, ...)
+{
+    char text[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    ConsolePrint(text, false);
+}
+
+static void ConsoleClear(void)
+{
+    if (!g_consoleOut) return;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(g_consoleOut, &info)) return;
+    DWORD cells = static_cast<DWORD>(info.dwSize.X) * static_cast<DWORD>(info.dwSize.Y);
+    COORD home = { 0, 0 };
+    DWORD written = 0;
+    if (g_consoleLockReady) EnterCriticalSection(&g_consoleLock);
+    FillConsoleOutputCharacterA(g_consoleOut, ' ', cells, home, &written);
+    FillConsoleOutputAttribute(g_consoleOut, info.wAttributes, cells, home, &written);
+    SetConsoleCursorPosition(g_consoleOut, home);
+    if (g_consoleLockReady) LeaveCriticalSection(&g_consoleLock);
+}
+
+static void LogTaggedLines(const char* tag, const char* text, const char* level)
+{
+    if (!text) return;
+    char buffer[2048];
+    std::snprintf(buffer, sizeof(buffer), "%s", text);
+    char* line = buffer;
+    while (line && *line) {
+        char* end = line;
+        while (*end && *end != '\r' && *end != '\n') ++end;
+        char saved = *end;
+        *end = '\0';
+        if (*line) {
+            if (level && level[0] && !EqualsNoCase(level, "INFO")) {
+                Log("[%s][%s] %s", tag, level, line);
+            } else {
+                Log("[%s] %s", tag, line);
+            }
+        }
+        if (!saved) break;
+        line = end + 1;
+        while (*line == '\r' || *line == '\n') ++line;
+    }
+}
+
+// Public loader API. Plugin DLLs find these exports with GetProcAddress.
+extern "C" __declspec(dllexport) int __cdecl StartopiaPlusLogWrite(
+    const char* source, const char* level, const char* message)
+{
+    if (!g_log || !message) return 0;
+    if (!source || !source[0]) source = "plugin";
+    LogTaggedLines(source, message, level);
+    return 1;
+}
+
+static bool PluginSourceMatches(const std::string& fileName, const char* source)
+{
+    if (!source || !source[0]) return false;
+    std::string base = fileName;
+    size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos) base.resize(dot);
+    return EqualsNoCase(base.c_str(), source);
+}
+
+extern "C" __declspec(dllexport) int __cdecl StartopiaPlusLogSetStatus(
+    const char* source, const char* status)
+{
+    if (!source || !status || !g_pluginLockReady) return 0;
+    EnterCriticalSection(&g_pluginLock);
+    int found = 0;
+    for (LoadedPluginInfo& plugin : g_loadedPlugins) {
+        if (PluginSourceMatches(plugin.fileName, source)) {
+            std::snprintf(plugin.status, sizeof(plugin.status), "%s", status);
+            found = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_pluginLock);
+    return found;
+}
+
+extern "C" __declspec(dllexport) int __cdecl StartopiaPlusIsConsoleEnabled(void)
+{
+    return g_consoleCfg.enabled ? 1 : 0;
+}
+
+static std::vector<LoadedPluginInfo> PluginSnapshot(void)
+{
+    std::vector<LoadedPluginInfo> copy;
+    if (!g_pluginLockReady) return copy;
+    EnterCriticalSection(&g_pluginLock);
+    copy = g_loadedPlugins;
+    LeaveCriticalSection(&g_pluginLock);
+    return copy;
+}
+
+// -----------------------------------------------------------------------------
+// Optional third-party log mirror
+// -----------------------------------------------------------------------------
+struct MirrorFile {
+    std::string name;
+    unsigned long long offset;
+    std::string pending;
+    std::string signature;
+};
+static std::vector<MirrorFile> g_mirrorFiles;
+
+static bool IsOwnLoaderLog(const std::string& name)
+{
+    return EqualsNoCase(name.c_str(), "StartopiaPlugins.log") ||
+           EqualsNoCase(name.c_str(), "StartopiaPlugins.old.log");
+}
+
+static unsigned long long FileSizeA(const std::string& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    return (static_cast<unsigned long long>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+}
+
+static std::string ReadTailSignature(const std::string& path, unsigned long long endOffset)
+{
+    if (endOffset == 0) return std::string();
+    HANDLE hFile = CreateFileA(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return std::string();
+    unsigned long long len = endOffset < 64 ? endOffset : 64;
+    LARGE_INTEGER pos;
+    pos.QuadPart = static_cast<LONGLONG>(endOffset - len);
+    char buf[64];
+    DWORD got = 0;
+    std::string sig;
+    if (SetFilePointerEx(hFile, pos, nullptr, FILE_BEGIN) &&
+        ReadFile(hFile, buf, static_cast<DWORD>(len), &got, nullptr) && got > 0) {
+        sig.assign(buf, got);
+    }
+    CloseHandle(hFile);
+    return sig;
+}
+
+static void InitMirrorBaselines(void)
+{
+    if (!g_consoleCfg.mirrorLogs || !g_mirrorLockReady) return;
+    std::string dir(g_pluginDir);
+    WIN32_FIND_DATAA fd{};
+    HANDLE hFind = FindFirstFileA((dir + "*.log").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    EnterCriticalSection(&g_mirrorLock);
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::string name = fd.cFileName;
+        if (IsOwnLoaderLog(name)) continue;
+        MirrorFile mf;
+        mf.name = name;
+        mf.offset = FileSizeA(dir + name);
+        mf.signature = ReadTailSignature(dir + name, mf.offset);
+        g_mirrorFiles.push_back(mf);
+    } while (FindNextFileA(hFind, &fd));
+    LeaveCriticalSection(&g_mirrorLock);
+    FindClose(hFind);
+}
+
+static std::string MirrorSourceName(const std::string& fileName)
+{
+    std::string name = fileName;
+    size_t dot = name.find_last_of('.');
+    if (dot != std::string::npos) name.resize(dot);
+    return name;
+}
+
+static void PollMirrorLogs(void)
+{
+    if (!g_consoleCfg.mirrorLogs || !g_mirrorLockReady) return;
+    std::vector<std::string> lines;
+    std::string dir(g_pluginDir);
+
+    EnterCriticalSection(&g_mirrorLock);
+    WIN32_FIND_DATAA fd{};
+    HANDLE hFind = FindFirstFileA((dir + "*.log").c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::string name = fd.cFileName;
+            if (IsOwnLoaderLog(name)) continue;
+
+            MirrorFile* entry = nullptr;
+            for (MirrorFile& mf : g_mirrorFiles) {
+                if (EqualsNoCase(mf.name.c_str(), name.c_str())) { entry = &mf; break; }
+            }
+            if (!entry) {
+                MirrorFile mf;
+                mf.name = name;
+                mf.offset = 0;
+                g_mirrorFiles.push_back(mf);
+                entry = &g_mirrorFiles.back();
+            }
+
+            std::string fullPath = dir + name;
+            unsigned long long size = FileSizeA(fullPath);
+            if (size < entry->offset) {
+                // The plugin reopened its log in write mode. Start again at 0.
+                entry->offset = 0;
+                entry->pending.clear();
+                entry->signature.clear();
+            }
+            if (size <= entry->offset) continue;
+
+            HANDLE hFile = CreateFileA(fullPath.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile == INVALID_HANDLE_VALUE) continue;
+
+            // If the bytes before the old offset changed, the file was
+            // truncated and refilled before this poll. Start again at 0.
+            if (entry->offset > 0 && !entry->signature.empty() &&
+                entry->offset >= entry->signature.size()) {
+                LARGE_INTEGER sigPos;
+                sigPos.QuadPart = static_cast<LONGLONG>(entry->offset - entry->signature.size());
+                char sigBuf[64];
+                DWORD sigGot = 0;
+                if (SetFilePointerEx(hFile, sigPos, nullptr, FILE_BEGIN) &&
+                    ReadFile(hFile, sigBuf, static_cast<DWORD>(entry->signature.size()), &sigGot, nullptr) &&
+                    (sigGot != entry->signature.size() ||
+                     std::memcmp(sigBuf, entry->signature.data(), sigGot) != 0)) {
+                    entry->offset = 0;
+                    entry->pending.clear();
+                    entry->signature.clear();
+                }
+            }
+
+            LARGE_INTEGER pos;
+            pos.QuadPart = static_cast<LONGLONG>(entry->offset);
+            if (SetFilePointerEx(hFile, pos, nullptr, FILE_BEGIN)) {
+                std::string source = MirrorSourceName(name);
+                std::string tail = entry->signature;
+                for (int pass = 0; pass < 4 && entry->offset < size; ++pass) {
+                    char chunk[16384];
+                    DWORD want = static_cast<DWORD>(size - entry->offset);
+                    if (want > sizeof(chunk)) want = sizeof(chunk);
+                    DWORD got = 0;
+                    if (!ReadFile(hFile, chunk, want, &got, nullptr) || got == 0) break;
+                    for (DWORD i = 0; i < got; ++i) {
+                        if (chunk[i] == '\0') chunk[i] = ' ';
+                    }
+                    entry->offset += got;
+                    entry->pending.append(chunk, got);
+                    tail.append(chunk, got);
+                    if (tail.size() > 64) tail.erase(0, tail.size() - 64);
+
+                    size_t start = 0;
+                    for (;;) {
+                        size_t nl = entry->pending.find('\n', start);
+                        if (nl == std::string::npos) break;
+                        std::string line = entry->pending.substr(start, nl - start);
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        if (!line.empty()) {
+                            lines.push_back("[MIRROR:" + source + "] " + line);
+                        }
+                        start = nl + 1;
+                    }
+                    if (start > 0) entry->pending.erase(0, start);
+                    if (entry->pending.size() > 8192) {
+                        lines.push_back("[MIRROR:" + source + "] " + entry->pending);
+                        entry->pending.clear();
+                    }
+                }
+                entry->signature = tail;
+            }
+            CloseHandle(hFile);
+        } while (FindNextFileA(hFind, &fd));
+        FindClose(hFind);
+    }
+    LeaveCriticalSection(&g_mirrorLock);
+
+    for (const std::string& line : lines) {
+        Log("%s", line.c_str());
+    }
+}
+
+static void LogDebugText(const char* text)
+{
+    if (!text || !text[0]) return;
+    LogTaggedLines("DEBUG", text, "INFO");
+}
+
+static void HandleConsoleCommand(const std::string& rawLine);
+
+static DWORD WINAPI ConsoleThread(LPVOID)
+{
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) {
+        AllocConsole();
+    }
+    SetConsoleTitleA("Startopia+ Plugins Loader CLI");
+
+    g_consoleOut = CreateFileA("CONOUT$", GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (g_consoleOut == nullptr || g_consoleOut == INVALID_HANDLE_VALUE) {
+        g_consoleOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (g_consoleOut == INVALID_HANDLE_VALUE) g_consoleOut = nullptr;
+    }
+    g_consoleIn = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (g_consoleIn == nullptr || g_consoleIn == INVALID_HANDLE_VALUE) {
+        g_consoleIn = GetStdHandle(STD_INPUT_HANDLE);
+        if (g_consoleIn == INVALID_HANDLE_VALUE) g_consoleIn = nullptr;
+    }
+
+    // Flush startup lines. New lines keep entering the queue until this pass
+    // finds it empty, so no line is lost between startup and console ready.
+    for (;;) {
+        std::vector<std::string> batch;
+        EnterCriticalSection(&g_logLock);
+        batch.swap(g_consoleBacklog);
+        if (batch.empty()) {
+            g_consoleReady = true;
+            LeaveCriticalSection(&g_logLock);
+            break;
+        }
+        LeaveCriticalSection(&g_logLock);
+        for (const std::string& line : batch) ConsolePrint(line.c_str(), false);
+    }
+
+    if (!g_consoleOut) {
+        InterlockedExchange(&g_consoleRunning, 0);
+        return 0;
+    }
+    if (!g_consoleIn) {
+        ConsolePrint("CLI input is not available. Logs still go to StartopiaPlugins.log.", false);
+        while (InterlockedCompareExchange(&g_consoleRunning, 1, 1) != 0) Sleep(500);
+        return 0;
+    }
+
+    ConsolePrint("Startopia+ Plugins Loader CLI. Type 'help' for commands.", false);
+    while (InterlockedCompareExchange(&g_consoleRunning, 1, 1) != 0) {
+        ConsolePrint("> ", false);
+        char buffer[1024]{};
+        DWORD read = 0;
+        if (!ReadConsoleA(g_consoleIn, buffer, sizeof(buffer) - 1, &read, nullptr)) {
+            Sleep(250);
+            continue;
+        }
+        if (read == 0) {
+            Sleep(100);
+            continue;
+        }
+        buffer[read] = '\0';
+        std::string line(buffer, read);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        line = TrimCopy(line);
+        if (!line.empty()) HandleConsoleCommand(line);
+    }
+    return 0;
+}
+
+static DWORD WINAPI MirrorThread(LPVOID)
+{
+    HANDLE hMap = nullptr;
+    HANDLE hBufferReady = nullptr;
+    HANDLE hDataReady = nullptr;
+    void* view = nullptr;
+
+    if (g_consoleCfg.captureDebugOutput) {
+        hMap = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+            0, 4096, "DBWIN_BUFFER");
+        if (!hMap) {
+            hMap = OpenFileMappingA(FILE_MAP_READ, FALSE, "DBWIN_BUFFER");
+        }
+        hBufferReady = CreateEventA(nullptr, FALSE, FALSE, "DBWIN_BUFFER_READY");
+        hDataReady = CreateEventA(nullptr, FALSE, FALSE, "DBWIN_DATA_READY");
+        if (hMap && hBufferReady && hDataReady) {
+            view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 4096);
+        }
+        if (view) SetEvent(hBufferReady);
+    }
+
+    DWORD pollMs = static_cast<DWORD>(g_consoleCfg.mirrorPollMs);
+    if (pollMs < 100) pollMs = 100;
+    if (pollMs > 5000) pollMs = 5000;
+
+    while (InterlockedCompareExchange(&g_mirrorRunning, 1, 1) != 0) {
+        if (view && hDataReady) {
+            DWORD wait = WaitForSingleObject(hDataReady, pollMs);
+            if (wait == WAIT_OBJECT_0) {
+                DWORD pid = *reinterpret_cast<const DWORD*>(view);
+                const char* text = reinterpret_cast<const char*>(view) + sizeof(DWORD);
+                char copy[4080];
+                size_t len = 0;
+                while (len < sizeof(copy) - 1 && text[len] != '\0') ++len;
+                std::memcpy(copy, text, len);
+                copy[len] = '\0';
+                SetEvent(hBufferReady);
+                if (pid == GetCurrentProcessId() && len > 0) {
+                    LogDebugText(copy);
+                }
+            }
+        } else {
+            Sleep(pollMs);
+        }
+        PollMirrorLogs();
+    }
+
+    if (view) UnmapViewOfFile(view);
+    if (hMap) CloseHandle(hMap);
+    if (hBufferReady) CloseHandle(hBufferReady);
+    if (hDataReady) CloseHandle(hDataReady);
+    return 0;
 }
 
 static bool SafeRead(uintptr_t addr, void* out, size_t size)
@@ -458,6 +985,145 @@ static void DumpAllThreads(const ModuleList* modules, const char* tag)
     Log("[THR:%s] total process threads: %d", tag, count);
 }
 
+static void HandleConsoleCommand(const std::string& rawLine)
+{
+    std::string line = TrimCopy(rawLine);
+    if (line.empty()) return;
+    std::string lower = line;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    size_t split = lower.find(' ');
+    std::string cmd = (split == std::string::npos) ? lower : lower.substr(0, split);
+    std::string rest = (split == std::string::npos) ? std::string() : TrimCopy(line.substr(split + 1));
+    std::string restLower = rest;
+    for (char& c : restLower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    if (cmd == "help" || cmd == "?") {
+        ConsolePrint("Commands:", false);
+        ConsolePrint("  help                     Show this command list", false);
+        ConsolePrint("  plugins                  Show loaded plugins and their status", false);
+        ConsolePrint("  status                   Show loader, console, watchdog and plugin state", false);
+        ConsolePrint("  watchdog                 Show main-thread watchdog state", false);
+        ConsolePrint("  mirror                   Show mirrored plugin log files", false);
+        ConsolePrint("  log status               Show console pause and filter state", false);
+        ConsolePrint("  log pause | resume       Pause or resume console output (the log file keeps writing)", false);
+        ConsolePrint("  log filter <text>        Show only console lines that contain <text>", false);
+        ConsolePrint("  log filter clear         Remove the console filter", false);
+        ConsolePrint("  log clear | cls          Clear the console window", false);
+        return;
+    }
+
+    if (cmd == "plugins") {
+        std::vector<LoadedPluginInfo> plugins = PluginSnapshot();
+        ConsolePrintf("Loaded plugins (%u):", static_cast<unsigned>(plugins.size()));
+        if (plugins.empty()) {
+            ConsolePrint("  (none)", false);
+            return;
+        }
+        for (const LoadedPluginInfo& p : plugins) {
+            std::string initText = p.hasInitializeASI ? (std::to_string(p.initMs) + "ms") : std::string("none");
+            ConsolePrintf("  %-28s base=0x%08X load=%lums init=%s status=%s",
+                p.fileName.c_str(),
+                static_cast<unsigned int>(reinterpret_cast<uintptr_t>(p.module)),
+                p.loadMs, initText.c_str(),
+                p.status[0] ? p.status : "(no status)");
+        }
+        return;
+    }
+
+    if (cmd == "status") {
+        std::vector<LoadedPluginInfo> plugins = PluginSnapshot();
+        int ready = 0;
+        for (const LoadedPluginInfo& p : plugins) {
+            if (EqualsNoCase(p.status, "ready") || EqualsNoCase(p.status, "active") ||
+                EqualsNoCase(p.status, "running")) ++ready;
+        }
+        ConsolePrintf("Startopia+ Plugins Loader | uptime=%lums | plugins=%u reported-ready=%d",
+            static_cast<unsigned long>(GetTickCount() - g_startTick),
+            static_cast<unsigned>(plugins.size()), ready);
+        ConsolePrintf("Console: enabled=%d ready=%d paused=%d filter=\"%s\"",
+            g_consoleCfg.enabled ? 1 : 0, g_consoleReady ? 1 : 0,
+            InterlockedCompareExchange(&g_consolePaused, 0, 0) ? 1 : 0, g_consoleFilter);
+        ConsolePrintf("Mirror: plugin-logs=%d debug-output=%d interval=%dms",
+            g_consoleCfg.mirrorLogs ? 1 : 0, g_consoleCfg.captureDebugOutput ? 1 : 0,
+            g_consoleCfg.mirrorPollMs);
+        ConsolePrintf("Watchdog: enabled=%d running=%d interval=%dms stall=%dms heartbeat=%dms",
+            g_cfg.watchdog, g_watchdogRunning ? 1 : 0, g_cfg.intervalMs, g_cfg.stallMs, g_cfg.heartbeatMs);
+        for (const LoadedPluginInfo& p : plugins) {
+            ConsolePrintf("  %-28s %s", p.fileName.c_str(), p.status[0] ? p.status : "(no status)");
+        }
+        return;
+    }
+
+    if (cmd == "watchdog") {
+        ConsolePrintf("Watchdog: enabled=%d running=%d interval=%dms stall=%dms heartbeat=%dms threadDump=%dms",
+            g_cfg.watchdog, g_watchdogRunning ? 1 : 0, g_cfg.intervalMs, g_cfg.stallMs,
+            g_cfg.heartbeatMs, g_cfg.threadDumpMs);
+        ConsolePrintf("DumpThreads=%d MaxLogKB=%d", g_cfg.dumpThreads, g_cfg.maxLogKB);
+        return;
+    }
+
+    if (cmd == "mirror") {
+        ConsolePrintf("Mirror: plugin-logs=%d debug-output=%d interval=%dms",
+            g_consoleCfg.mirrorLogs ? 1 : 0, g_consoleCfg.captureDebugOutput ? 1 : 0,
+            g_consoleCfg.mirrorPollMs);
+        if (g_mirrorLockReady) {
+            EnterCriticalSection(&g_mirrorLock);
+            if (g_mirrorFiles.empty()) {
+                ConsolePrint("  No plugin log files are tracked yet.", false);
+            } else {
+                for (const MirrorFile& mf : g_mirrorFiles) {
+                    ConsolePrintf("  %-32s read=%llu bytes pending=%u bytes",
+                        mf.name.c_str(), mf.offset,
+                        static_cast<unsigned>(mf.pending.size()));
+                }
+            }
+            LeaveCriticalSection(&g_mirrorLock);
+        }
+        return;
+    }
+
+    if (cmd == "cls" || cmd == "clear") {
+        ConsoleClear();
+        return;
+    }
+
+    if (cmd == "log") {
+        if (restLower == "pause") {
+            InterlockedExchange(&g_consolePaused, 1);
+            ConsolePrint("Console output paused. The log file still receives all lines.", false);
+        } else if (restLower == "resume") {
+            InterlockedExchange(&g_consolePaused, 0);
+            ConsolePrint("Console output resumed.", false);
+        } else if (restLower == "status") {
+            ConsolePrintf("Console: enabled=%d ready=%d paused=%d filter=\"%s\"",
+                g_consoleCfg.enabled ? 1 : 0, g_consoleReady ? 1 : 0,
+                InterlockedCompareExchange(&g_consolePaused, 0, 0) ? 1 : 0, g_consoleFilter);
+        } else if (restLower == "clear") {
+            ConsoleClear();
+        } else if (restLower == "filter") {
+            if (g_consoleFilter[0]) ConsolePrintf("Console filter: \"%s\"", g_consoleFilter);
+            else ConsolePrint("Console filter: (none)", false);
+        } else if (restLower.rfind("filter ", 0) == 0) {
+            std::string arg = TrimCopy(rest.substr(7));
+            if (EqualsNoCase(arg.c_str(), "clear")) {
+                g_consoleFilter[0] = '\0';
+                ConsolePrint("Console filter cleared.", false);
+            } else if (!arg.empty()) {
+                std::snprintf(g_consoleFilter, sizeof(g_consoleFilter), "%s", arg.c_str());
+                ConsolePrintf("Console filter set to \"%s\". The log file is not filtered.", g_consoleFilter);
+            } else {
+                ConsolePrint("Usage: log filter <text> | log filter clear", false);
+            }
+        } else {
+            ConsolePrint("Usage: log status | pause | resume | clear | filter <text> | filter clear", false);
+        }
+        return;
+    }
+
+    ConsolePrintf("Unknown command: %s. Type 'help' for commands.", cmd.c_str());
+}
+
 static bool StartsWithNoCase(const char* text, const char* prefix)
 {
     if (prefix[0] == '\0') return false;
@@ -583,7 +1249,17 @@ static void EnsureDefaultIni(const std::string& iniPath)
         "; 1 = dump all threads on a stall, 0 = main thread only\r\n"
         "DumpThreads=1\r\n"
         "; Log file is rotated above this size (KB)\r\n"
-        "MaxLogKB=4096\r\n";
+        "MaxLogKB=4096\r\n"
+        "\r\n"
+        "[Console]\r\n"
+        "; 1 = open the CLI console window, 0 = log file only\r\n"
+        "Enabled=0\r\n"
+        "; 1 = mirror new lines from plugins\\*.log into the loader log\r\n"
+        "MirrorPluginLogs=1\r\n"
+        "; 1 = capture OutputDebugString text from this game process\r\n"
+        "CaptureDebugOutput=1\r\n"
+        "; Log mirror check period in milliseconds (100-5000)\r\n"
+        "MirrorPollMs=500\r\n";
     HANDLE h = CreateFileA(iniPath.c_str(), GENERIC_WRITE, 0, nullptr,
         CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -607,6 +1283,16 @@ static void LoadDiagConfig(const std::string& iniPath)
     if (g_cfg.heartbeatMs < 0) g_cfg.heartbeatMs = 0;
     if (g_cfg.threadDumpMs < 0) g_cfg.threadDumpMs = 0;
     if (g_cfg.maxLogKB < 64) g_cfg.maxLogKB = 64;
+}
+
+static void LoadConsoleConfig(const std::string& iniPath)
+{
+    g_consoleCfg.enabled = static_cast<int>(GetPrivateProfileIntA("Console", "Enabled", 0, iniPath.c_str()));
+    g_consoleCfg.mirrorLogs = static_cast<int>(GetPrivateProfileIntA("Console", "MirrorPluginLogs", 1, iniPath.c_str()));
+    g_consoleCfg.captureDebugOutput = static_cast<int>(GetPrivateProfileIntA("Console", "CaptureDebugOutput", 1, iniPath.c_str()));
+    g_consoleCfg.mirrorPollMs = static_cast<int>(GetPrivateProfileIntA("Console", "MirrorPollMs", 500, iniPath.c_str()));
+    if (g_consoleCfg.mirrorPollMs < 100) g_consoleCfg.mirrorPollMs = 100;
+    if (g_consoleCfg.mirrorPollMs > 5000) g_consoleCfg.mirrorPollMs = 5000;
 }
 
 struct WindowSearch {
@@ -908,6 +1594,7 @@ static void LoadAllPlugins()
     std::string iniPath = gameDir + "StartopiaPlugins.ini";
     EnsureDefaultIni(iniPath);
     LoadDiagConfig(iniPath);
+    LoadConsoleConfig(iniPath);
 
     std::string logPath = gameDir + "StartopiaPlugins.log";
     {
@@ -923,6 +1610,12 @@ static void LoadAllPlugins()
     }
     InitializeCriticalSection(&g_logLock);
     g_logLockReady = true;
+    InitializeCriticalSection(&g_pluginLock);
+    g_pluginLockReady = true;
+    InitializeCriticalSection(&g_consoleLock);
+    g_consoleLockReady = true;
+    InitializeCriticalSection(&g_mirrorLock);
+    g_mirrorLockReady = true;
     g_log = std::fopen(logPath.c_str(), "w");
 
     char exePath[MAX_PATH] = {};
@@ -938,6 +1631,38 @@ static void LoadAllPlugins()
     Log("[SESSION] loader base=0x%08X game main thread=%lu",
         static_cast<unsigned int>(reinterpret_cast<uintptr_t>(GetModuleHandleA("StartopiaPluginsLoader.dll"))),
         g_mainThreadId);
+
+    Log("[INFO] CLI console %s (Enabled=%d).",
+        g_consoleCfg.enabled ? "enabled" : "disabled", g_consoleCfg.enabled);
+    Log("[INFO] Third-party mirror: plugin-logs=%d debug-output=%d interval=%dms.",
+        g_consoleCfg.mirrorLogs, g_consoleCfg.captureDebugOutput, g_consoleCfg.mirrorPollMs);
+    if (g_consoleCfg.enabled) {
+        InterlockedExchange(&g_consoleRunning, 1);
+        HANDLE hConsole = CreateThread(nullptr, 0, ConsoleThread, nullptr, 0, nullptr);
+        if (hConsole) {
+            CloseHandle(hConsole);
+        } else {
+            InterlockedExchange(&g_consoleRunning, 0);
+            if (g_logLockReady) {
+                EnterCriticalSection(&g_logLock);
+                g_consoleReady = true;
+                g_consoleBacklog.clear();
+                LeaveCriticalSection(&g_logLock);
+            }
+            Log("[WARN] Could not start CLI console thread (err=%lu).", GetLastError());
+        }
+    }
+    if (g_consoleCfg.mirrorLogs || g_consoleCfg.captureDebugOutput) {
+        InitMirrorBaselines();
+        InterlockedExchange(&g_mirrorRunning, 1);
+        HANDLE hMirror = CreateThread(nullptr, 0, MirrorThread, nullptr, 0, nullptr);
+        if (hMirror) {
+            CloseHandle(hMirror);
+        } else {
+            InterlockedExchange(&g_mirrorRunning, 0);
+            Log("[WARN] Could not start plugin mirror thread (err=%lu).", GetLastError());
+        }
+    }
 
     InstallCrashHandlers();
     Log("[OK] Crash handlers installed (first-chance VEH and unhandled filter).");
@@ -996,7 +1721,16 @@ static void LoadAllPlugins()
         SetDllDirectoryA(nullptr);
 
         if (hPlugin != nullptr) {
-            g_loadedPlugins.push_back(hPlugin);
+            LoadedPluginInfo info{};
+            info.fileName = fileName;
+            info.module = hPlugin;
+            info.loadMs = static_cast<unsigned long>(loadMs);
+            info.initMs = 0;
+            info.hasInitializeASI = false;
+            std::snprintf(info.status, sizeof(info.status), "loaded");
+            if (g_pluginLockReady) EnterCriticalSection(&g_pluginLock);
+            g_loadedPlugins.push_back(info);
+            if (g_pluginLockReady) LeaveCriticalSection(&g_pluginLock);
             Log("[OK] Loaded %s at 0x%08X (LoadLibrary took %lu ms)",
                 fileName.c_str(), static_cast<unsigned int>(reinterpret_cast<uintptr_t>(hPlugin)),
                 static_cast<unsigned long>(loadMs));
@@ -1008,8 +1742,18 @@ static void LoadAllPlugins()
                     fileName.c_str(), static_cast<unsigned int>(reinterpret_cast<uintptr_t>(pInitAsi)));
                 DWORD initStart = GetTickCount();
                 pInitAsi();
+                unsigned long initMs = static_cast<unsigned long>(GetTickCount() - initStart);
+                if (g_pluginLockReady) EnterCriticalSection(&g_pluginLock);
+                for (LoadedPluginInfo& plugin : g_loadedPlugins) {
+                    if (plugin.module == hPlugin) {
+                        plugin.hasInitializeASI = true;
+                        plugin.initMs = initMs;
+                        break;
+                    }
+                }
+                if (g_pluginLockReady) LeaveCriticalSection(&g_pluginLock);
                 Log("[OK] InitializeASI in %s returned after %lu ms",
-                    fileName.c_str(), static_cast<unsigned long>(GetTickCount() - initStart));
+                    fileName.c_str(), initMs);
             } else {
                 Log("[PLUGIN] %s has no InitializeASI export (DllMain only)", fileName.c_str());
             }
@@ -1021,8 +1765,12 @@ static void LoadAllPlugins()
         }
     }
 
+    size_t loadedCount = 0;
+    if (g_pluginLockReady) EnterCriticalSection(&g_pluginLock);
+    loadedCount = g_loadedPlugins.size();
+    if (g_pluginLockReady) LeaveCriticalSection(&g_pluginLock);
     Log("[INFO] Plugin load pass complete: %u plugin(s) loaded.",
-        static_cast<unsigned>(g_loadedPlugins.size()));
+        static_cast<unsigned>(loadedCount));
 
     g_pluginsLoaded = true;
     if (g_cfg.watchdog) {
@@ -1051,14 +1799,24 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
     }
     else if (reason == DLL_PROCESS_DETACH) {
         g_watchdogRunning = 0;
+        InterlockedExchange(&g_consoleRunning, 0);
+        InterlockedExchange(&g_mirrorRunning, 0);
         if (g_pluginsLoaded) {
             Log("[EXIT] Process detach: game is closing (uptime %lu ms).",
                 static_cast<unsigned long>(GetTickCount() - g_startTick));
         }
-        for (auto it = g_loadedPlugins.rbegin(); it != g_loadedPlugins.rend(); ++it) {
-            FreeLibrary(*it);
+        // Do not hold the plugin lock while FreeLibrary runs: plugin detach
+        // code can call StartopiaPlusLogSetStatus and take the same lock.
+        std::vector<HMODULE> modules;
+        if (g_pluginLockReady) EnterCriticalSection(&g_pluginLock);
+        for (const LoadedPluginInfo& plugin : g_loadedPlugins) {
+            modules.push_back(plugin.module);
         }
         g_loadedPlugins.clear();
+        if (g_pluginLockReady) LeaveCriticalSection(&g_pluginLock);
+        for (auto it = modules.rbegin(); it != modules.rend(); ++it) {
+            FreeLibrary(*it);
+        }
     }
     return TRUE;
 }

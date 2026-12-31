@@ -1,4 +1,5 @@
 #include "../../Shared/MinHook.h"
+#include "StartopiaPluginAPI.h"
 
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
@@ -305,9 +306,17 @@ static char      g_logPath[MAX_PATH]{};
 static FILE* g_logFile = nullptr;
 static bool      g_pluginInitialized = false;
 static HMODULE   g_hSelfModule = nullptr;
+static const char* g_status = "loaded";
 
 static void LogHud(const char* fmt, ...)
 {
+    char msgBuf[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msgBuf, sizeof(msgBuf), fmt, args);
+    va_end(args);
+
+    if (SP_LogWrite("StartopiaHUD", "INFO", msgBuf)) return;
     if (!g_config.enableLog) return;
     if (!g_logFile && g_logPath[0] != '\0') {
         fopen_s(&g_logFile, g_logPath, "a");
@@ -317,17 +326,17 @@ static void LogHud(const char* fmt, ...)
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
-    char msgBuf[1024];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(msgBuf, sizeof(msgBuf), fmt, args);
-    va_end(args);
-
     fprintf(g_logFile, "[%04d-%02d-%02d %02d:%02d:%02d.%03d] %s",
         st.wYear, st.wMonth, st.wDay,
         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
         msgBuf);
     fflush(g_logFile);
+}
+
+static void SetHudStatus(const char* status)
+{
+    g_status = status;
+    SP_LogSetStatus("StartopiaHUD", g_status);
 }
 
 static bool ParseIniBool(const char* val, bool defaultVal)
@@ -1506,6 +1515,7 @@ static void InstallHudHooks()
     g_hud = DetectHudOffsets(timeStamp);
     if (!g_hud) {
         LogHud("[HUD] Game build TimeStamp=0x%08X is not a supported Startopia build; HUD hooks skipped.\n", timeStamp);
+        SetHudStatus("disabled (unknown build)");
         return;
     }
 
@@ -1651,6 +1661,7 @@ static void InstallHudHooks()
 
     LogHud("[INIT] StartopiaHUD active (%s, EnableHudScale=%d, HUDScale=%.2f).\n",
         g_hud->versionLabel, g_config.enableHudScale ? 1 : 0, g_config.hudScale);
+    SetHudStatus("active");
 }
 
 static bool IsStubLauncherProcess()
@@ -1680,11 +1691,15 @@ static void InitHudPlugin()
         LoadOrCreateHudIni();
         InstallHudHooks();
     }
+    else {
+        SetHudStatus("inactive (stub launcher)");
+    }
 }
 
 extern "C" __declspec(dllexport) void InitializeASI()
 {
     InitHudPlugin();
+    SP_LogSetStatus("StartopiaHUD", g_status);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved)
@@ -1695,6 +1710,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         InitHudPlugin();
     }
     else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        SetHudStatus("stopped");
         if (g_logFile) {
             fclose(g_logFile);
             g_logFile = nullptr;

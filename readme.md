@@ -62,7 +62,9 @@ A standalone x86 binary patcher that modifies `startopia.exe` (creating a backup
 A lightweight, deterministic 32-bit (`x86`) plugin loader triggered at boot by `StartopiaPlusPatcher`:
 * **Zero System-Proxy Conflicts:** Avoids fragile `winmm.dll` or `binkw32.dll` export-forwarding bloat and Windows AppCompat shim redirection.
 * **Automatic Plugin Discovery:** Scans `<Startopia>\plugins\` in alphabetical order for valid 32-bit `.dll` and `.asi` modules, invoking `DllMain` as well as optional `InitializeASI` / lifecycle exports.
-* **Configuration & Diagnostics:** Supports INI-based load ordering, ignore lists, and startup logging via `StartopiaPlugins.ini` and `StartopiaPlugins.log`.
+* **Configuration & Diagnostics:** Supports INI-based diagnostics and startup logging via `StartopiaPlugins.ini` and `StartopiaPlugins.log`.
+* **Optional CLI Console:** Set `Enabled=1` under `[Console]` in `StartopiaPlugins.ini` to open a native console at startup. All loader and plugin lines still go to `StartopiaPlugins.log` when the console is off. Commands: `help`, `plugins`, `status`, `watchdog`, `mirror`, and `log status|pause|resume|clear|filter <text>|filter clear`.
+* **Plugin Log Routing:** Built-in plugins send log lines through the loader's shared `StartopiaPluginAPI.h` API. For third-party plugins, the loader can mirror new lines from `plugins\*.log` and capture debug output from `OutputDebugString` (`MirrorPluginLogs=1`, `CaptureDebugOutput=1`, `MirrorPollMs=500`). This mirror is best-effort and cannot see private plugin actions that never reach a log or debug output.
 
 ### 3. WAVtoTFA (`tools\WAVtoTFA.exe`)
 A self-contained, single-executable Win32 GUI utility (statically linked for zero loose runtime dependencies) for bi-directional audio conversion (**WAV ↔ TFA**):

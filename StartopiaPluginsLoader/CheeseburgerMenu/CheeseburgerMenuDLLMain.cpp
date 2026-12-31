@@ -16,6 +16,7 @@
 #include <queue>
 #include <mutex>
 #include "../../Shared/MinHook.h"
+#include "StartopiaPluginAPI.h"
 
 // Dear ImGui Headers (External DX11 + Win32 Overlay)
 #include "../../Shared/imgui.h"
@@ -130,25 +131,32 @@ static bool IsReadableMemory(const void* ptr, size_t size)
 
 void LogMsg(const char* fmt, ...)
 {
-    if (!g_config.toggleConsole && (!g_config.outputCrashLog || g_logFile == nullptr)) {
-        return;
-    }
-
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
-
     char msgBuf[1024];
     va_list args;
     va_start(args, fmt);
     vsnprintf(msgBuf, sizeof(msgBuf), fmt, args);
     va_end(args);
 
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
     char finalBuf[1200];
     snprintf(finalBuf, sizeof(finalBuf), "[%04d-%02d-%02d %02d:%02d:%02d.%03d] %s",
         st.wYear, st.wMonth, st.wDay,
         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
         msgBuf);
 
+    if (SP_LogWrite("CheeseburgerMenu", "INFO", msgBuf)) {
+        // The loader owns the shared log and console. Keep the old console
+        // option working when the loader console is disabled.
+        if (g_config.toggleConsole && !SP_IsConsoleEnabled()) {
+            printf("%s", finalBuf);
+        }
+        return;
+    }
+
+    if (!g_config.toggleConsole && (!g_config.outputCrashLog || g_logFile == nullptr)) {
+        return;
+    }
     if (g_config.toggleConsole) {
         printf("%s", finalBuf);
     }
@@ -5790,13 +5798,13 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
     HMODULE hModule = (HMODULE)lpReserved;
     Sleep(1000);
 
-    if (g_config.toggleConsole) {
+    if (g_config.toggleConsole && !SP_IsConsoleEnabled()) {
         AllocConsole();
         FILE* f = nullptr;
         freopen_s(&f, "CONOUT$", "w", stdout);
     }
 
-    if (g_config.outputCrashLog) {
+    if (g_config.outputCrashLog && !SP_LogAvailable()) {
         char logPath[MAX_PATH]{};
         ResolvePluginDirPath("mod_crash.log", logPath, sizeof(logPath));
         fopen_s(&g_logFile, logPath, "w");
@@ -5851,6 +5859,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
     }
 
     LogMsg("Startopia Cheeseburger Menu Plugin ready! Press [%s] to toggle visibility.\n", g_config.hotkeyName);
+    SP_LogSetStatus("CheeseburgerMenu", "ready");
 
     if (g_config.useImGUI) {
         RunImGuiWindowLoop(hModule);

@@ -223,6 +223,7 @@ endif()
 
 add_library(StartopiaPluginsLoader SHARED
     StartopiaPluginsLoader/StartopiaPluginsLoaderDLLMain.cpp
+    Shared/StartopiaPluginAPI.h
 )
 configure_startopia_target(StartopiaPluginsLoader)
 target_compile_definitions(StartopiaPluginsLoader PRIVATE

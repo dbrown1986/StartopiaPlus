@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdint>
 #include "MinHook.h"
+#include "StartopiaPluginAPI.h"
 
 // __try / __except come from Shared/mingw_compat.h, which CMake force-includes
 // on all targets (same as StartopiaDisplay, StartopiaHUD and StartopiaMusic).
@@ -242,6 +243,7 @@ static bool g_offsetsDetected = false;
 static bool g_bootHookInstalled = false;
 static bool g_startHookInstalled = false;
 static bool g_sandboxArgPresent = false;
+static bool g_unknownBuild = false;
 static bool g_flagSetLogged = false;
 static bool g_hasLaunched = false;
 static bool g_missionIdExplicit = false;
@@ -293,22 +295,22 @@ static void ResolvePluginDirectory(char* outDir, size_t outSize)
 
 static void LogQuickSandbox(const char* fmt, ...)
 {
+    char msg[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+
+    if (SP_LogWrite("QuickSandbox", "INFO", msg)) return;
+
     char logPath[MAX_PATH];
     snprintf(logPath, sizeof(logPath), "%s\\QuickSandbox.log", g_pluginDir);
-
     FILE* f = fopen(logPath, "a");
     if (!f) return;
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
-    fprintf(f, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(f, fmt, args);
-    va_end(args);
-
-    fprintf(f, "\n");
+    fprintf(f, "[%02d:%02d:%02d.%03d] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
     fflush(f);
     fclose(f);
 }
@@ -877,6 +879,15 @@ static void __fastcall hkStartSandbox(unsigned char mode, unsigned char arg)
 // ==============================================================================
 extern "C" __declspec(dllexport) void InitializeASI()
 {
+    if (g_unknownBuild) {
+        SP_LogSetStatus("QuickSandbox", "disabled (unknown build)");
+    } else if (g_bootHookInstalled) {
+        SP_LogSetStatus("QuickSandbox", "active");
+    } else if (g_sandboxArgPresent) {
+        SP_LogSetStatus("QuickSandbox", "waiting for boot hook");
+    } else {
+        SP_LogSetStatus("QuickSandbox", "idle (no /sandbox)");
+    }
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/)
@@ -894,15 +905,18 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
         // Without /sandbox or /sandbox:<id>, do nothing at all.
         const char* cmdLine = GetCommandLineA();
         if (!ParseSandboxCommandLine(cmdLine, g_targetSandboxId)) {
+            SP_LogSetStatus("QuickSandbox", "idle (no /sandbox)");
             return TRUE;
         }
 
         g_sandboxArgPresent = true;
 
-        char logPath[MAX_PATH];
-        snprintf(logPath, sizeof(logPath), "%s\\QuickSandbox.log", g_pluginDir);
-        FILE* f = fopen(logPath, "w");
-        if (f) fclose(f);
+        if (!SP_LogAvailable()) {
+            char logPath[MAX_PATH];
+            snprintf(logPath, sizeof(logPath), "%s\\QuickSandbox.log", g_pluginDir);
+            FILE* f = fopen(logPath, "w");
+            if (f) fclose(f);
+        }
 
         g_gameBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
         LogQuickSandbox("[INIT] /sandbox flag detected (target mission ID: %d).", (int)g_targetSandboxId);
@@ -913,6 +927,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
         // 1.01.1-b3_debug or 1.02); unknown builds stay inert.
         if (!DetectGameVersion()) {
             g_sandboxArgPresent = false;
+            g_unknownBuild = true;
+            SP_LogSetStatus("QuickSandbox", "disabled (unknown build)");
             return TRUE;
         }
 
@@ -960,6 +976,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
         }
     }
     else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        SP_LogSetStatus("QuickSandbox", "stopped");
         if (g_vehHandle != nullptr) {
             RemoveVectoredExceptionHandler(g_vehHandle);
             g_vehHandle = nullptr;

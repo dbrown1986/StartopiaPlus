@@ -4,6 +4,13 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
+
+// MinGW headers default _WIN32_WINNT to Windows Server 2003 (0x0502), which hides
+// GetTickCount64 and SetFilePointerEx. Ask for Vista or newer explicitly.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+
 #include <windows.h>
 #include <winioctl.h>
 #include <mmsystem.h>
@@ -25,6 +32,7 @@
 #include <cctype>
 
 #include "../../Shared/MinHook.h"
+#include "StartopiaPluginAPI.h"
 
 #define DR_MP3_IMPLEMENTATION
 #include "../../Shared/dr_mp3.h"
@@ -285,13 +293,18 @@ static void CleanupOldSilentTfas()
 
 static void LogAudio(const char* fmt, ...)
 {
+    char msg[1024];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+
+    if (SP_LogWrite("StartopiaMusic", "INFO", msg)) return;
+
     InitPluginPaths();
     FILE* f = std::fopen(g_pluginLogPath.c_str(), "a");
     if (!f) return;
-    va_list args;
-    va_start(args, fmt);
-    std::vfprintf(f, fmt, args);
-    va_end(args);
+    std::fputs(msg, f);
     std::fclose(f);
 }
 
@@ -1800,6 +1813,13 @@ static void InstallAudioHooks()
 extern "C" __declspec(dllexport) void InitializeASI()
 {
     InstallAudioHooks();
+    if (g_engineBuildSupported) {
+        char status[128];
+        std::snprintf(status, sizeof(status), "active (%s)", g_offsets.label);
+        SP_LogSetStatus("StartopiaMusic", status);
+    } else {
+        SP_LogSetStatus("StartopiaMusic", "disabled (unknown build)");
+    }
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
@@ -1810,6 +1830,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
     }
     else if (reason == DLL_PROCESS_DETACH) {
         g_hooksInstalled = false;
+        SP_LogSetStatus("StartopiaMusic", "stopped");
         g_musicPlayer.Shutdown();
         if (g_pDS) {
             g_pDS->Release();

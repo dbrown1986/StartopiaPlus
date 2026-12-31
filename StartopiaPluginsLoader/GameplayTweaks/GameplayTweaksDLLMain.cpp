@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include "../../Shared/MinHook.h"
+#include "StartopiaPluginAPI.h"
 
 // Dear ImGui Headers (External DX11 + Win32 Overlay)
 #include "../../Shared/imgui.h"
@@ -74,11 +75,15 @@ static void ResolvePluginPath(const char* fileName, char* out, size_t outSize)
 
 static void LogMsg(const char* fmt, ...)
 {
-    if (!g_logFile) return;
+    char msg[1024];
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(g_logFile, fmt, ap);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
+
+    if (SP_LogWrite("GameplayTweaks", "INFO", msg)) return;
+    if (!g_logFile) return;
+    fputs(msg, g_logFile);
     fflush(g_logFile);
 }
 
@@ -911,7 +916,9 @@ static DWORD WINAPI MainThread(LPVOID)
 
     ResolvePluginPath("StartopiaGameplayTweaks.ini", g_iniPath, sizeof(g_iniPath));
     ResolvePluginPath("GameplayTweaks.log", g_logPath, sizeof(g_logPath));
-    g_logFile = fopen(g_logPath, "w");
+    if (!SP_LogAvailable()) {
+        g_logFile = fopen(g_logPath, "w");
+    }
 
     LoadOrCreateIniConfig();
     LogMsg("[INIT] Startopia Gameplay Tweaks loaded. MemauTargetable=%d VerminTargetable=%d\n",
@@ -920,9 +927,11 @@ static DWORD WINAPI MainThread(LPVOID)
     InstallAttackTargetHook();
 
     SetMenuVisibility(false);
+    SP_LogSetStatus("GameplayTweaks", "ready");
     RunOverlayLoop();
 
     LogMsg("[EXIT] Overlay loop ended.\n");
+    SP_LogSetStatus("GameplayTweaks", "stopped");
     if (g_logFile) {
         fclose(g_logFile);
         g_logFile = nullptr;
